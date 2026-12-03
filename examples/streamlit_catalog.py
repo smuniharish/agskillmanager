@@ -16,7 +16,11 @@ from skill_manager import (
 
 st.set_page_config(page_title="Skill Manager", layout="wide")
 st.title("Skill Manager lifecycle console")
-st.caption("Local demonstration. Enforce authentication and durable review storage in production.")
+st.caption(
+    "Local demonstration. Pending Skills persist to the YAML directory, but approval "
+    "evidence is kept in memory: after a restart agent-approved Skills return to review. "
+    "Enforce authentication and a persistent feedback store in production."
+)
 if message := st.session_state.pop("notice", None):
     st.success(message)
 

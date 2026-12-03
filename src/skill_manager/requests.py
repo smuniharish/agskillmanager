@@ -3,42 +3,63 @@
 Each operation takes one frozen, validated request model, mirroring the
 request objects of the downstream packages (RetrievalLoom, feedback-manager,
 mcp-capability-router, refresh-engine and agxai). Invalid input fails when the
-request is built, with `pydantic.ValidationError`.
+request is built, with `pydantic.ValidationError`; input values are never
+echoed in the error.
 """
 
 from __future__ import annotations
 
-import re
+import math
 from collections.abc import Mapping
-from typing import Annotated, Any
+from typing import Annotated, Any, Self
 
 from feedback_manager import ExecutionContext
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 from refresh_engine import EventPublisher, RefreshMode
 
+from skill_manager._frozen import FREEZE, NO_SECRET_KEYS, FrozenDict, SafeJson
+from skill_manager._types import (
+    Key,
+    Label,
+    Paragraph,
+    Query,
+    SkillId,
+    SkillName,
+    SkillVersion,
+    SourceId,
+    version_key,
+)
 from skill_manager.generation import SkillGenerator
 from skill_manager.models import Skill, SkillLifecycleState, SkillOrigin
 
-_SECRET_KEY = re.compile(r"(?:secret|password|token|credential|api[_-]?key|authorization)", re.I)
-_Text = Annotated[str, StringConstraints(min_length=1)]
+RESERVED_FEEDBACK_KEYS = frozenset({"skill_id", "skill_revision", "content_digest"})
+"""Feedback metadata keys the manager sets itself to bind a decision to one revision."""
 
 
 class RequestModel(BaseModel):
     """Base for frozen, extra-forbid request models that may hold arbitrary objects."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", arbitrary_types_allowed=True, hide_input_in_errors=True
+    )
 
 
-def _reject_secret_keys(metadata: Mapping[str, Any]) -> None:
-    for key, value in metadata.items():
-        if _SECRET_KEY.search(key):
-            raise ValueError("feedback metadata may not contain credential-like keys")
-        if isinstance(value, Mapping):
-            _reject_secret_keys(value)
-        elif isinstance(value, (tuple, list)):
-            for item in value:
-                if isinstance(item, Mapping):
-                    _reject_secret_keys(item)
+def _revalidate(skill: Skill) -> Skill:
+    return Skill.model_validate(skill.model_dump())
+
+
+ValidatedSkill = Annotated[Skill, AfterValidator(_revalidate)]
+"""A Skill validated again at the request boundary, even if built with ``model_construct``."""
+
+
+class SkillRef(RequestModel):
+    """Input of `SkillRegistry.get` and `SkillSource.delete`.
+
+    Attributes:
+        skill_id: The immutable Skill ID.
+    """
+
+    skill_id: SkillId
 
 
 class LoadSkillRequest(RequestModel):
@@ -49,8 +70,18 @@ class LoadSkillRequest(RequestModel):
         version: Exact version to load by name; the highest active version otherwise.
     """
 
-    name_or_skill_id: _Text
-    version: _Text | None = None
+    name_or_skill_id: Label
+    version: SkillVersion | None = None
+
+    @model_validator(mode="after")
+    def _valid_reference(self) -> Self:
+        if self.name_or_skill_id.startswith("sk_"):
+            SkillRef(skill_id=self.name_or_skill_id)
+            if self.version is not None:
+                raise ValueError("version applies only to a lookup by name")
+        else:
+            SkillLookup(name=self.name_or_skill_id)
+        return self
 
 
 class SkillLookup(RequestModel):
@@ -58,11 +89,12 @@ class SkillLookup(RequestModel):
 
     Attributes:
         name: Skill name.
-        version: Exact version; the highest active PEP 440 version otherwise.
+        version: Exact version, compared by PEP 440 equality; the highest
+            active version otherwise.
     """
 
-    name: _Text
-    version: _Text | None = None
+    name: SkillName
+    version: SkillVersion | None = None
 
 
 class SkillQuery(RequestModel):
@@ -88,21 +120,24 @@ class SkillDiscoveryFilters(RequestModel):
 
     Attributes:
         name: Skill name.
-        version: Skill version.
+        version: Skill version, compared by PEP 440 equality.
         tag: A tag the Skill carries.
         capability: A capability name the Skill requires.
     """
 
-    name: _Text | None = None
-    version: _Text | None = None
-    tag: _Text | None = None
-    capability: _Text | None = None
+    name: SkillName | None = None
+    version: SkillVersion | None = None
+    tag: Label | None = None
+    capability: Label | None = None
 
     def matches(self, skill: Skill) -> bool:
         """Return whether ``skill`` satisfies every set filter."""
         return (
             (self.name is None or skill.metadata.name == self.name)
-            and (self.version is None or skill.metadata.version == self.version)
+            and (
+                self.version is None
+                or version_key(skill.metadata.version) == version_key(self.version)
+            )
             and (self.tag is None or self.tag in skill.metadata.tags)
             and (
                 self.capability is None
@@ -111,17 +146,22 @@ class SkillDiscoveryFilters(RequestModel):
         )
 
 
+MAX_TOP_K = 1000
+"""Most Skills one discovery returns; larger result sets should be paged by the caller."""
+
+
 class DiscoverSkillsRequest(RequestModel):
     """Input of `SkillManager.discover` and `DiscoveryProvider.discover`.
 
     Attributes:
-        query: Natural-language task description; blank lists active Skills by ID.
-        top_k: Maximum number of Skills.
+        query: Natural-language task description of at most 8000 characters;
+            blank lists active Skills by ID.
+        top_k: 1 to 1000 Skills.
         filters: Exact-match filters.
     """
 
-    query: str
-    top_k: int = Field(default=5, ge=1)
+    query: Query
+    top_k: int = Field(default=5, ge=1, le=MAX_TOP_K)
     filters: SkillDiscoveryFilters = Field(default_factory=SkillDiscoveryFilters)
 
     def matches(self, skill: Skill) -> bool:
@@ -129,16 +169,27 @@ class DiscoverSkillsRequest(RequestModel):
         return skill.lifecycle.state is SkillLifecycleState.ACTIVE and self.filters.matches(skill)
 
 
+class IndexSkillsRequest(RequestModel):
+    """Input of `DiscoveryProvider.index`.
+
+    Attributes:
+        skills: The complete set of discoverable Skills, replacing the previous index.
+    """
+
+    skills: tuple[Skill, ...]
+
+
 class RegisterSkillRequest(RequestModel):
     """Input of `SkillManager.register_skill`.
 
     Attributes:
-        skill: The revision to register.
-        source_id: Source to persist to; defaults to the first source.
+        skill: The revision to register; validated again at this boundary.
+        source_id: Source to persist to; defaults to the owning source of an
+            existing Skill, then the first source.
     """
 
-    skill: Skill
-    source_id: _Text | None = None
+    skill: ValidatedSkill
+    source_id: SourceId | None = None
 
 
 class GenerateSkillRequest(RequestModel):
@@ -147,29 +198,35 @@ class GenerateSkillRequest(RequestModel):
     Attributes:
         generator: Produces the candidate Skill.
         input: Task description, prompt or structured input for the generator.
-        parent_skill_id: Rejected revision to improve; its rejections are
+        parent_skill_id: ``REJECTED`` revision to improve; its rejections are
             passed to the generator and the result joins its lineage.
         source_id: Source to persist to; defaults to the first source.
     """
 
     generator: SkillGenerator
     input: Any
-    parent_skill_id: _Text | None = None
-    source_id: _Text | None = None
+    parent_skill_id: SkillId | None = None
+    source_id: SourceId | None = None
+
+
+def _no_reserved_keys(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    if RESERVED_FEEDBACK_KEYS.intersection(value):
+        raise ValueError(
+            "feedback metadata may not set " + ", ".join(sorted(RESERVED_FEEDBACK_KEYS))
+        )
+    return value
+
+
+FeedbackMetadata = Annotated[SafeJson, AfterValidator(_no_reserved_keys)]
+"""Non-secret, deeply immutable feedback metadata without reserved keys."""
 
 
 class _ReviewRequest(RequestModel):
-    skill_id: _Text
-    reviewer: _Text | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    skill_id: SkillId
+    reviewer: Label | None = None
+    metadata: FeedbackMetadata = Field(default_factory=FrozenDict)
     execution_context: ExecutionContext | None = None
-    idempotency_key: _Text | None = None
-
-    @field_validator("metadata")
-    @classmethod
-    def _no_secret_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
-        _reject_secret_keys(value)
-        return value
+    idempotency_key: Key | None = None
 
 
 class ApproveSkillRequest(_ReviewRequest):
@@ -179,12 +236,14 @@ class ApproveSkillRequest(_ReviewRequest):
         skill_id: The ``PENDING_APPROVAL`` revision to activate.
         reviewer: Who approved it.
         reason: Why it was approved.
-        metadata: Non-secret feedback metadata; credential-like keys are rejected.
+        metadata: Non-secret feedback metadata; credential-like keys at any
+            depth and the reserved keys ``skill_id``, ``skill_revision`` and
+            ``content_digest`` are rejected.
         execution_context: Agent run context forwarded to feedback-manager.
         idempotency_key: Deduplicates the submitted feedback event.
     """
 
-    reason: _Text | None = None
+    reason: Paragraph | None = None
 
 
 class RejectSkillRequest(_ReviewRequest):
@@ -194,61 +253,118 @@ class RejectSkillRequest(_ReviewRequest):
         skill_id: The ``PENDING_APPROVAL`` revision to reject.
         feedback: Non-blank reviewer feedback, later passed to a `SkillGenerator`.
         reviewer: Who rejected it.
-        metadata: Non-secret feedback metadata; credential-like keys are rejected.
+        metadata: Non-secret feedback metadata; see `ApproveSkillRequest.metadata`.
         execution_context: Agent run context forwarded to feedback-manager.
         idempotency_key: Deduplicates the submitted feedback event.
     """
 
-    feedback: str
+    feedback: Paragraph
 
-    @field_validator("feedback")
-    @classmethod
-    def _feedback_not_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("rejection feedback must not be empty")
-        return value
+
+class RemoveSkillRequest(RequestModel):
+    """Input of `SkillManager.remove_skill`.
+
+    Attributes:
+        skill_id: The ``ACTIVE`` or ``PENDING_APPROVAL`` Skill to remove;
+            ``REJECTED`` revisions are kept as audit history.
+    """
+
+    skill_id: SkillId
+
+
+class LifecycleTransition(RequestModel):
+    """Input of `SkillRegistry.replace_lifecycle`: a compare-and-swap of one revision.
+
+    Attributes:
+        previous: The stored revision the change was decided against.
+        current: The same revision with the new lifecycle and governance.
+    """
+
+    previous: Skill
+    current: ValidatedSkill
+
+    @model_validator(mode="after")
+    def _same_revision(self) -> Self:
+        if self.previous.content_digest != self.current.content_digest:
+            raise ValueError("a lifecycle transition may change only lifecycle and governance")
+        return self
+
+
+def _bundle_metadata(value: Mapping[str, str]) -> Mapping[str, str]:
+    if "root_skill_ids" in value:
+        raise ValueError("root_skill_ids is set by the manager")
+    return value
 
 
 class BuildBundleRequest(RequestModel):
     """Input of `SkillManager.build_bundle`.
 
     Attributes:
-        skills: Root Skills, or their IDs or names.
-        metadata: Extra bundle metadata; ``root_skill_ids`` is always set by the manager.
+        skills: 1 to 100 root Skills, or their IDs or names.
+        metadata: Up to 64 extra non-secret entries; ``root_skill_ids`` is set
+            by the manager.
     """
 
-    skills: tuple[Skill | str, ...] = Field(min_length=1)
-    metadata: dict[str, str] = Field(default_factory=dict)
+    skills: Annotated[tuple[Skill | Label, ...], Field(min_length=1, max_length=100)]
+    metadata: Annotated[
+        Mapping[Key, Paragraph],
+        Field(max_length=64),
+        NO_SECRET_KEYS,
+        AfterValidator(_bundle_metadata),
+        FREEZE,
+    ] = Field(default_factory=FrozenDict)
+
+
+def _finite(value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError("value must be finite")
+    return value
 
 
 class ScheduleRefreshRequest(RequestModel):
     """Input of `SkillManager.schedule_refresh`.
 
     Attributes:
-        interval: Seconds between refreshes.
+        interval: Finite seconds between refreshes.
         run_immediately: Refresh once as soon as the scheduler starts.
         events: refresh-engine publisher for scheduler lifecycle events.
         mode: refresh-engine mode of every scheduled refresh.
-        metadata: Metadata attached to every scheduled `RefreshRequest`.
+        metadata: Non-secret metadata attached to every scheduled `RefreshRequest`.
     """
 
-    interval: float = Field(gt=0)
+    interval: Annotated[float, Field(gt=0), AfterValidator(_finite)]
     run_immediately: bool = False
     events: EventPublisher | None = None
     mode: RefreshMode = RefreshMode.INCREMENTAL
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    metadata: SafeJson = Field(default_factory=FrozenDict)
+
+
+DEFAULT_MAX_STEPS = 100_000
+"""Default bound on candidate selections during one dependency resolution."""
 
 
 class ResolveDependenciesRequest(RequestModel):
     """Input of `resolve_dependencies`.
 
     Attributes:
-        roots: Skills whose dependencies are resolved.
+        roots: 1 to 100 distinct ``ACTIVE`` Skills whose dependencies are resolved.
         catalog: Candidate revisions; only ``ACTIVE`` ones are used.
+        max_steps: Candidate selections allowed before resolution gives up,
+            bounding worst-case backtracking.
     """
 
-    roots: tuple[Skill, ...]
-    catalog: tuple[Skill, ...]
+    roots: Annotated[tuple[ValidatedSkill, ...], Field(min_length=1, max_length=100)]
+    catalog: tuple[ValidatedSkill, ...]
+    max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=1)
+
+    @model_validator(mode="after")
+    def _active_distinct_roots(self) -> Self:
+        ids = [root.skill_id for root in self.roots]
+        if len(ids) != len(set(ids)):
+            raise ValueError("root Skills must be distinct")
+        if any(root.lifecycle.state is not SkillLifecycleState.ACTIVE for root in self.roots):
+            raise ValueError("root Skills must be ACTIVE")
+        return self
 
 
 class SkillYamlDocument(RequestModel):
@@ -264,18 +380,27 @@ class SkillYamlDocument(RequestModel):
 
 
 __all__ = [
+    "DEFAULT_MAX_STEPS",
+    "MAX_TOP_K",
+    "RESERVED_FEEDBACK_KEYS",
     "ApproveSkillRequest",
     "BuildBundleRequest",
     "DiscoverSkillsRequest",
+    "FeedbackMetadata",
     "GenerateSkillRequest",
+    "IndexSkillsRequest",
+    "LifecycleTransition",
     "LoadSkillRequest",
     "RegisterSkillRequest",
     "RejectSkillRequest",
+    "RemoveSkillRequest",
     "RequestModel",
     "ResolveDependenciesRequest",
     "ScheduleRefreshRequest",
     "SkillDiscoveryFilters",
     "SkillLookup",
     "SkillQuery",
+    "SkillRef",
     "SkillYamlDocument",
+    "ValidatedSkill",
 ]

@@ -11,6 +11,19 @@ class SkillManagerError(Exception):
     """Base class for expected Skill Manager failures."""
 
 
+class SkillManagerClosedError(SkillManagerError):
+    """The `SkillManager` is closing or closed and accepts no new operations."""
+
+
+class SkillRollbackError(SkillManagerError, ExceptionGroup):
+    """A mutation failed and restoring the previous state failed as well.
+
+    ``exceptions[0]`` is the original failure; the others are the compensation
+    failures. Affected stores may disagree until the Skill is written again or
+    the sources are refreshed.
+    """
+
+
 class OptionalDependencyError(SkillManagerError, ImportError):
     """An integration needs an extra that is not installed."""
 

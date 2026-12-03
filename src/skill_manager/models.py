@@ -2,44 +2,56 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-import secrets
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Annotated
-from urllib.parse import urlsplit
+from typing import Annotated, Any, Self
+from uuid import UUID
 
 from mcp_capability_router import Capability
-from packaging.specifiers import SpecifierSet
-from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-_ID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-_ID_PATTERN = re.compile(r"^sk_[0-9A-HJKMNP-TV-Z]{26}$")
-_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62})$")
-_SECRET_KEY_PATTERN = re.compile(
-    r"(?:secret|password|token|credential|api[_-]?key|authorization)", re.I
+from skill_manager._frozen import FREEZE, NO_SECRET_KEYS, FrozenDict
+from skill_manager._types import (
+    Instruction,
+    Key,
+    Label,
+    Locator,
+    Paragraph,
+    SkillId,
+    SkillName,
+    SkillVersion,
+    new_skill_id,
 )
 
-
-def is_skill_id(value: str) -> bool:
-    """Return whether ``value`` is a well-formed immutable Skill ID."""
-    return _ID_PATTERN.fullmatch(value) is not None
-
-
-def _new_skill_id() -> str:
-    value = secrets.randbits(128)
-    chars = ["0"] * 26
-    for index in range(25, -1, -1):
-        chars[index] = _ID_ALPHABET[value & 31]
-        value >>= 5
-    return "sk_" + "".join(chars)
+_CAPABILITY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
+MAX_REVISION = 2**31 - 1
+"""Highest Skill revision; it fits a signed 32-bit database integer."""
 
 
 class FrozenModel(BaseModel):
-    """Base for frozen, extra-forbid public domain models."""
+    """Base for frozen, extra-forbid domain models.
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    Collections are tuples and mappings are `FrozenDict` values, so a validated
+    model cannot change after construction. Input values are never echoed in
+    validation errors.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+
+    def replace(self, **changes: Any) -> Self:
+        """Return a copy with ``changes`` applied and every validator run again.
+
+        Unlike ``model_copy(update=...)``, the result is always valid.
+
+        Raises:
+            pydantic.ValidationError: If the changed model is invalid.
+        """
+        return type(self).model_validate({**dict(self), **changes})
 
 
 class SkillLifecycleState(StrEnum):
@@ -59,249 +71,281 @@ class SkillOrigin(StrEnum):
     SYSTEM = "system"
 
 
+def _unique_tags(tags: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(tags))
+
+
 class SkillMetadata(FrozenModel):
-    """Human-readable identity and semantic version metadata."""
+    """Human-readable identity and semantic version metadata.
 
-    name: str
-    version: str
-    description: str
-    tags: tuple[str, ...] = ()
+    Attributes:
+        name: Lowercase hyphenated name of at most 64 characters.
+        version: PEP 440 version, stored normalized.
+        description: What the Skill does, at most 4000 characters.
+        tags: Up to 32 distinct single-line tags; duplicates are dropped.
+    """
 
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        """Require a lowercase hyphenated name of at most 63 characters."""
-        if not _NAME_PATTERN.fullmatch(value):
-            raise ValueError("name must be lowercase alphanumeric words separated by hyphens")
-        return value
+    name: SkillName
+    version: SkillVersion
+    description: Paragraph
+    tags: Annotated[
+        tuple[Annotated[str, Field(max_length=64)], ...],
+        AfterValidator(_unique_tags),
+        Field(max_length=32),
+    ] = ()
 
-    @field_validator("version")
-    @classmethod
-    def validate_version(cls, value: str) -> str:
-        """Require a PEP 440 version."""
-        try:
-            Version(value)
-        except InvalidVersion as error:
-            raise ValueError("version must be a valid PEP 440 version") from error
-        return value
-
-    @field_validator("description")
-    @classmethod
-    def validate_description(cls, value: str) -> str:
-        """Require 1 to 4000 characters and strip surrounding whitespace."""
-        if not value.strip() or len(value) > 4000:
-            raise ValueError("description must contain 1 to 4000 characters")
-        return value.strip()
+    @model_validator(mode="after")
+    def _single_line_tags(self) -> Self:
+        if any(not tag.strip() or tag != tag.strip() or not tag.isprintable() for tag in self.tags):
+            raise ValueError("tags must be non-blank, printable and without surrounding spaces")
+        return self
 
 
 class SkillDependency(FrozenModel):
-    """A named Skill requirement with a PEP 440 version constraint."""
+    """A named Skill requirement with a PEP 440 version constraint.
 
-    name: str
+    Attributes:
+        name: Name of the required Skill.
+        version: ``*`` for any version, or a non-empty PEP 440 specifier set.
+    """
+
+    name: SkillName
     version: str = "*"
 
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        """Require a valid Skill name."""
-        if not _NAME_PATTERN.fullmatch(value):
-            raise ValueError("dependency name is invalid")
-        return value
-
-    @field_validator("version")
-    @classmethod
-    def validate_version(cls, value: str) -> str:
-        """Require ``*`` or a PEP 440 specifier set."""
-        if value != "*":
-            SpecifierSet(value)
-        return value
+    @model_validator(mode="after")
+    def _valid_specifier(self) -> Self:
+        if self.version != "*":
+            try:
+                SpecifierSet(self.version)
+            except InvalidSpecifier as error:
+                raise ValueError("version must be '*' or a PEP 440 specifier set") from error
+            if not self.version.strip():
+                raise ValueError("use '*' to accept any version")
+        return self
 
 
 class SkillCapability(FrozenModel):
-    """A required MCP capability expressed by its canonical name."""
+    """A required MCP capability, by name or capability ID.
+
+    Attributes:
+        name: 1 to 200 letters, digits, ``.``, ``_``, ``:``, ``/`` or ``-``.
+    """
 
     name: str
 
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        """Require 1 to 200 safe capability-name characters."""
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}", value):
+    @model_validator(mode="after")
+    def _valid_name(self) -> Self:
+        if not _CAPABILITY_NAME.fullmatch(self.name):
             raise ValueError("capability name must contain 1 to 200 safe characters")
-        return value
+        return self
 
 
 class SkillReference(FrozenModel):
-    """A safe, source-relative resource reference."""
+    """A safe, source-relative resource reference.
 
-    name: str
-    path: str
+    Attributes:
+        name: Resource name in Skill-name format.
+        path: Relative POSIX path without traversal, drive or scheme.
+    """
 
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        """Require a valid resource name."""
-        if not _NAME_PATTERN.fullmatch(value):
-            raise ValueError("resource name is invalid")
-        return value
+    name: SkillName
+    path: Annotated[str, Field(min_length=1, max_length=1024)]
 
-    @field_validator("path")
-    @classmethod
-    def validate_path(cls, value: str) -> str:
-        """Require a relative POSIX path without traversal, drive or scheme."""
-        if not value or "\\" in value or "\x00" in value or value.startswith(("/", "~")):
+    @model_validator(mode="after")
+    def _safe_path(self) -> Self:
+        path = self.path
+        if not path.isprintable() or "\\" in path or path.startswith(("/", "~")):
             raise ValueError("resource path must be a safe relative POSIX path")
-        parts = value.split("/")
+        parts = path.split("/")
         if any(part in {"", ".", ".."} for part in parts):
             raise ValueError("resource path may not contain empty, '.' or '..' segments")
         if ":" in parts[0]:
             raise ValueError("resource path may not include a drive or URI scheme")
-        return value
+        return self
 
 
 class SkillProvenance(FrozenModel):
-    """Origin and lineage facts for this immutable Skill revision."""
+    """Origin and lineage facts for this Skill revision.
+
+    Attributes:
+        origin: Who authored the revision.
+        created_at: Timezone-aware creation time.
+        source: Where it came from, such as a generator name or URL without credentials.
+        generation_context: Up to 64 non-secret context entries.
+        parent_skill_ids: Up to 16 distinct revisions this one derives from.
+    """
 
     origin: SkillOrigin = SkillOrigin.HUMAN
-    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    source: str | None = None
-    generation_context: dict[str, str] = Field(default_factory=dict)
-    parent_skill_ids: tuple[str, ...] = ()
-
-    @field_validator("created_at")
-    @classmethod
-    def require_timezone(cls, value: datetime) -> datetime:
-        """Require a timezone-aware timestamp."""
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError("created_at must be timezone-aware")
-        return value
-
-    @field_validator("source")
-    @classmethod
-    def reject_credential_urls(cls, value: str | None) -> str | None:
-        """Reject over-long sources and URLs with embedded credentials."""
-        if value is None:
-            return value
-        if len(value) > 1024:
-            raise ValueError("provenance source is too long")
-        parsed = urlsplit(value)
-        if parsed.username is not None or parsed.password is not None:
-            raise ValueError("provenance source may not contain URL credentials")
-        return value
-
-    @field_validator("generation_context")
-    @classmethod
-    def reject_secret_keys(cls, value: dict[str, str]) -> dict[str, str]:
-        """Reject context keys that name credentials or secrets."""
-        if any(_SECRET_KEY_PATTERN.search(key) for key in value):
-            raise ValueError("generation_context may not serialize credentials or secrets")
-        return value
-
-    @field_validator("parent_skill_ids")
-    @classmethod
-    def validate_parent_ids(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        """Require every parent to be a well-formed Skill ID."""
-        if any(not _ID_PATTERN.fullmatch(item) for item in value):
-            raise ValueError("parent Skill IDs must use the immutable Skill ID format")
-        return value
+    created_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+    source: Locator | None = None
+    generation_context: Annotated[
+        Mapping[Key, Paragraph], Field(max_length=64), NO_SECRET_KEYS, FREEZE
+    ] = Field(default_factory=FrozenDict)
+    parent_skill_ids: Annotated[tuple[SkillId, ...], Field(max_length=16)] = ()
 
 
 class SkillLifecycle(FrozenModel):
     """Current lifecycle state and transition timestamp."""
 
     state: SkillLifecycleState = SkillLifecycleState.ACTIVE
-    changed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    reason: str | None = None
+    changed_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+    reason: Paragraph | None = None
+
+
+def _event_id(value: str) -> str:
+    try:
+        return str(UUID(value))
+    except ValueError as error:
+        raise ValueError("event IDs must be UUIDs") from error
+
+
+_EventId = Annotated[str, AfterValidator(_event_id)]
 
 
 class SkillGovernance(FrozenModel):
-    """Approval and rejection audit references owned by the Skill domain."""
+    """Approval and rejection audit references owned by the Skill domain.
 
-    approval_event_id: str | None = None
-    rejection_event_id: str | None = None
-    reviewer: str | None = None
-    reason: str | None = None
+    Attributes:
+        approval_event_id: feedback-manager approval event of an ``ACTIVE`` revision.
+        rejection_event_id: feedback-manager rejection event of a ``REJECTED`` revision.
+        reviewer: Who made the decision.
+        reason: Why.
+    """
+
+    approval_event_id: _EventId | None = None
+    rejection_event_id: _EventId | None = None
+    reviewer: Label | None = None
+    reason: Paragraph | None = None
+
+
+_PROMPTS = Annotated[Mapping[Key, Instruction], Field(max_length=100), NO_SECRET_KEYS, FREEZE]
 
 
 class Skill(FrozenModel):
-    """Canonical, immutable Skill revision."""
+    """Canonical, immutable Skill revision.
+
+    ``skill_id`` names one Skill; its name and version never change. Its
+    content may change only together with a higher ``revision``, and the
+    content of a stored revision never changes. Lifecycle state and
+    governance evidence must agree:
+
+    - ``REJECTED`` requires a rejection event and no approval event.
+    - ``ACTIVE`` forbids a rejection event.
+    - ``PENDING_APPROVAL`` carries no events, reviewer or reason.
+    - An approval event requires ``ACTIVE``.
+
+    Attributes:
+        skill_id: ``sk_`` plus a ULID; generated when omitted.
+        revision: 1 to 2**31 - 1.
+        instructions: 1 to 100 instructions, at most 100000 characters together.
+        dependencies: Up to 100 distinct required Skill names.
+        capabilities: Up to 100 distinct required MCP capabilities.
+        resources: Up to 100 resource references.
+        prompts: Up to 100 named prompt templates without credential-like keys.
+    """
 
     api_version: str = "1.0"
     kind: str = "skill"
-    skill_id: str = Field(default_factory=_new_skill_id)
-    revision: Annotated[int, Field(ge=1)] = 1
+    skill_id: SkillId = Field(default_factory=new_skill_id)
+    revision: Annotated[int, Field(ge=1, le=MAX_REVISION)] = 1
     metadata: SkillMetadata
-    instructions: tuple[str, ...]
-    dependencies: tuple[SkillDependency, ...] = ()
-    capabilities: tuple[SkillCapability, ...] = ()
-    resources: tuple[SkillReference, ...] = ()
-    prompts: dict[str, str] = Field(default_factory=dict)
+    instructions: Annotated[tuple[Instruction, ...], Field(min_length=1, max_length=100)]
+    dependencies: Annotated[tuple[SkillDependency, ...], Field(max_length=100)] = ()
+    capabilities: Annotated[tuple[SkillCapability, ...], Field(max_length=100)] = ()
+    resources: Annotated[tuple[SkillReference, ...], Field(max_length=100)] = ()
+    prompts: _PROMPTS = Field(default_factory=FrozenDict)
     provenance: SkillProvenance = Field(default_factory=SkillProvenance)
     lifecycle: SkillLifecycle = Field(default_factory=SkillLifecycle)
     governance: SkillGovernance = Field(default_factory=SkillGovernance)
 
-    @field_validator("skill_id")
-    @classmethod
-    def validate_id(cls, value: str) -> str:
-        """Require the ``sk_`` plus 26-character ULID format."""
-        if not _ID_PATTERN.fullmatch(value):
-            raise ValueError("skill_id must use the immutable 'sk_' plus 26-character ULID format")
-        return value
-
-    @field_validator("api_version")
-    @classmethod
-    def validate_api_version(cls, value: str) -> str:
-        """Require schema version ``1.0``."""
-        if value != "1.0":
-            raise ValueError(f"unsupported Skill schema version: {value!r}")
-        return value
-
-    @field_validator("kind")
-    @classmethod
-    def validate_kind(cls, value: str) -> str:
-        """Require kind ``skill``."""
-        if value != "skill":
-            raise ValueError("kind must be 'skill'")
-        return value
-
-    @field_validator("instructions")
-    @classmethod
-    def validate_instructions(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        """Enforce instruction count and size limits and strip whitespace."""
-        if (
-            not value
-            or len(value) > 100
-            or any(not item.strip() or len(item) > 12000 for item in value)
-            or sum(len(item) for item in value) > 100_000
-        ):
-            raise ValueError("instructions exceed schema count or size limits")
-        return tuple(item.strip() for item in value)
-
     @model_validator(mode="after")
-    def validate_unique_declarations(self) -> Skill:
-        """Reject duplicate declarations and secret-like prompt keys."""
-        dep_names = [dependency.name for dependency in self.dependencies]
-        if len(dep_names) != len(set(dep_names)):
-            raise ValueError("duplicate dependency names are not allowed")
-        cap_names = [capability.name for capability in self.capabilities]
-        if len(cap_names) != len(set(cap_names)):
-            raise ValueError("duplicate required capabilities are not allowed")
-        if len(self.provenance.parent_skill_ids) != len(set(self.provenance.parent_skill_ids)):
-            raise ValueError("duplicate parent Skill IDs are not allowed")
-        if any(_SECRET_KEY_PATTERN.search(key) for key in self.prompts):
-            raise ValueError("prompt keys may not represent serialized credentials or secrets")
+    def _consistent(self) -> Self:
+        if self.api_version != "1.0":
+            raise ValueError(f"unsupported Skill schema version: {self.api_version!r}")
+        if self.kind != "skill":
+            raise ValueError("kind must be 'skill'")
+        if sum(len(item) for item in self.instructions) > 100_000:
+            raise ValueError("instructions may contain at most 100000 characters together")
+        for label, names in (
+            ("dependency names", [item.name for item in self.dependencies]),
+            ("required capabilities", [item.name for item in self.capabilities]),
+            ("resource names", [item.name for item in self.resources]),
+            ("parent Skill IDs", list(self.provenance.parent_skill_ids)),
+        ):
+            if len(names) != len(set(names)):
+                raise ValueError(f"duplicate {label} are not allowed")
+        if self.skill_id in self.provenance.parent_skill_ids:
+            raise ValueError("a Skill cannot be its own parent")
+        _check_governance(self.lifecycle.state, self.governance)
         return self
+
+    @property
+    def content_digest(self) -> str:
+        """Return the SHA-256 of everything a reviewer approves.
+
+        It covers the ID, revision, metadata, instructions, dependencies,
+        capabilities, resources, prompts and provenance, but not the lifecycle
+        or governance, so any content change yields a new digest.
+        """
+        content = self.model_dump(mode="json", exclude={"lifecycle", "governance"})
+        encoded = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _check_governance(state: SkillLifecycleState, governance: SkillGovernance) -> None:
+    approved, rejected = governance.approval_event_id, governance.rejection_event_id
+    if approved and rejected:
+        raise ValueError("a Skill cannot carry both approval and rejection evidence")
+    if state is SkillLifecycleState.REJECTED and not rejected:
+        raise ValueError("a REJECTED Skill requires a rejection event")
+    if state is not SkillLifecycleState.REJECTED and rejected:
+        raise ValueError("only a REJECTED Skill may carry a rejection event")
+    if approved and state is not SkillLifecycleState.ACTIVE:
+        raise ValueError("only an ACTIVE Skill may carry an approval event")
+    if state is SkillLifecycleState.PENDING_APPROVAL and (governance.reviewer or governance.reason):
+        raise ValueError("a PENDING_APPROVAL Skill carries no review decision")
 
 
 class SkillBundle(FrozenModel):
-    """Resolved Skill data for an application; this value is not a runtime."""
+    """Resolved Skill data for an application; this value is not a runtime.
+
+    Attributes:
+        skills: The resolved Skills in dependency-first order.
+        instructions: Every instruction of ``skills``, in order.
+        dependency_order: Skill IDs of ``skills``.
+        dependencies: Every declared dependency of ``skills``.
+        capabilities: Required capability name to the selected MCP capabilities.
+        resources: Every resource reference of ``skills``.
+        prompts: The merged prompt templates.
+        provenance: Provenance of each of ``skills``.
+        metadata: Caller metadata plus ``root_skill_ids``.
+    """
 
     skills: tuple[Skill, ...]
     instructions: tuple[str, ...]
     dependency_order: tuple[str, ...]
     dependencies: tuple[SkillDependency, ...]
-    capabilities: dict[str, tuple[Capability, ...]] = Field(default_factory=dict)
+    capabilities: Annotated[Mapping[str, tuple[Capability, ...]], FREEZE] = Field(
+        default_factory=FrozenDict
+    )
     resources: tuple[SkillReference, ...] = ()
-    prompts: dict[str, str] = Field(default_factory=dict)
+    prompts: Annotated[Mapping[str, str], FREEZE] = Field(default_factory=FrozenDict)
     provenance: tuple[SkillProvenance, ...]
-    metadata: dict[str, str] = Field(default_factory=dict)
+    metadata: Annotated[Mapping[str, str], FREEZE] = Field(default_factory=FrozenDict)
+
+
+__all__ = [
+    "MAX_REVISION",
+    "FrozenModel",
+    "Skill",
+    "SkillBundle",
+    "SkillCapability",
+    "SkillDependency",
+    "SkillGovernance",
+    "SkillLifecycle",
+    "SkillLifecycleState",
+    "SkillMetadata",
+    "SkillOrigin",
+    "SkillProvenance",
+    "SkillReference",
+]

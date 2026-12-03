@@ -55,7 +55,7 @@ dependencies = [
 
 [project.optional-dependencies]
 langchain = [
-  "langchain-core>=1.8.5,<2",
+  "langchain-core>=1.9.0,<2",
   "xstructured>=1.0.1,<2",
 ]
 otel = [
@@ -81,7 +81,7 @@ test = [
 ]
 lint = ["ruff>=0.17.6"]
 types = [
-  "pyrefly>=1.5.1",
+  "pyrefly>=1.5.2",
   "types-pyyaml>=6.0.12.20261122",
 ]
 docs = [
@@ -95,10 +95,9 @@ dev = [
   { include-group = "types" },
 ]
 examples = [
-  "deepagents>=0.7.44,<1",
   "fastmcp>=4.2.6,<5",
   "langchain>=1.5.2,<2",
-  "langchain-openai>=1.8.5,<2",
+  "langchain-openai>=1.8.6,<2",
   "langgraph>=1.2.25,<2",
   "opentelemetry-exporter-otlp-proto-http>=1.45.3,<2",
   "streamlit>=1.68.0,<2",
@@ -113,9 +112,6 @@ module-name = "skill_manager"
 
 [tool.uv]
 default-groups = ["dev"]
-# google-genai, pulled in by the deepagents example, caps tenacity below the 9.2 line that
-# refresh-engine requires. The override only applies to this project's development lock.
-override-dependencies = ["tenacity>=9.2.1,<10"]
 
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"

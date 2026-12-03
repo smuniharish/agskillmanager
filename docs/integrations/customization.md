@@ -29,17 +29,22 @@ reuse RetrievalLoom's `EmbeddingModelABC`, `RerankerABC` and `NLIABC`.
 
 ```python
 from feedback_manager import FeedbackManager
-from skill_manager import SkillManager, SkillManagerSetup
+from skill_manager import SkillLifecycleState, SkillManager, SkillManagerSetup, SkillQuery
 
 
 async def use_custom_feedback(store):
     feedback = FeedbackManager(store=store, learning=False)
     try:
         async with SkillManager(SkillManagerSetup(feedback_manager=feedback)) as manager:
-            return await manager.list_pending_skills()
+            return await manager.list_skills(
+                SkillQuery(states=frozenset({SkillLifecycleState.PENDING_APPROVAL}))
+            )
     finally:
         await feedback.aclose()
 ```
+
+A feedback manager with a persistent store is also what makes agent approvals
+verifiable after a restart (see [Governance](../guide/governance.md#persistence-and-restarts)).
 
 Configure learning artifact/vector/graph storage through feedback-manager's
 learning engine, then inject that manager. For external scheduling call `refresh`

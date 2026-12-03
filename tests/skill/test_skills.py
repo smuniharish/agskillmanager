@@ -41,17 +41,18 @@ def test_setup_and_quickstart_scripts(
     assert "Remove personal information." in capsys.readouterr().out
 
 
-def test_source_contract_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["source_template:MemorySkillSource", "--path", "assets"],
+        ["skill_manager:InMemorySkillRegistry", "--registry"],
+    ],
+)
+def test_contract_runner(monkeypatch: pytest.MonkeyPatch, arguments: list[str]) -> None:
     directory = SKILLS / "agskillmanager-extend"
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "check_source.py",
-            "source_template:MemorySkillSource",
-            "--path",
-            str(directory / "assets"),
-        ],
-    )
+    if "--path" in arguments:
+        arguments = [*arguments[:-1], str(directory / "assets")]
+    monkeypatch.setattr("sys.argv", ["check_source.py", *arguments])
     with pytest.raises(SystemExit) as result:
         runpy.run_path(str(directory / "scripts" / "check_source.py"), run_name="__main__")
     assert result.value.code == 0

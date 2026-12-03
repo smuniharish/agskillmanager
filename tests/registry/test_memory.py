@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from skill_manager import (
     InMemorySkillRegistry,
+    LifecycleTransition,
     SkillConflictError,
+    SkillLifecycle,
     SkillLifecycleState,
     SkillLookup,
+    SkillQuery,
+    SkillRef,
 )
-from skill_manager.registry import SkillRegistry, check_write, latest
+from skill_manager.registry import SkillRegistry, _latest
 from skill_manager.testing import SkillRegistryContract
 from tests.helpers import make_skill
 
@@ -18,23 +24,9 @@ class TestInMemorySkillRegistry(SkillRegistryContract):
         return InMemorySkillRegistry()
 
 
-def test_check_write_rules() -> None:
-    skill = make_skill()
-    check_write(None, skill, [skill.skill_id])
-    check_write(skill, skill, [])
-    pending = make_skill(state=SkillLifecycleState.PENDING_APPROVAL)
-    check_write(None, pending, ["other"])
-    with pytest.raises(SkillConflictError, match="multiple active"):
-        check_write(None, skill, ["other"])
-    with pytest.raises(SkillConflictError, match="stale"):
-        check_write(skill.model_copy(update={"revision": 2}), skill, [])
-    with pytest.raises(SkillConflictError, match="immutable"):
-        check_write(skill, skill.model_copy(update={"instructions": ("Other.",)}), [])
-
-
-def test_latest_breaks_ties_by_id() -> None:
-    first, second = make_skill(), make_skill()
-    assert latest([first, second]) == max(first, second, key=lambda item: item.skill_id)
+def test_latest_breaks_version_ties_by_id() -> None:
+    first, second = make_skill(version="1.0"), make_skill(version="1.0.0")
+    assert _latest([first, second]) == max(first, second, key=lambda item: item.skill_id)
 
 
 async def test_removing_one_of_two_revisions_keeps_the_other() -> None:
@@ -43,6 +35,24 @@ async def test_removing_one_of_two_revisions_keeps_the_other() -> None:
     pending = make_skill(state=SkillLifecycleState.PENDING_APPROVAL)
     await registry.put(active)
     await registry.put(pending)
-    await registry.remove(pending.skill_id)
+    await registry.remove(pending)
     assert await registry.by_name(SkillLookup(name=active.metadata.name)) == active
-    await registry.aclose()
+    await registry.remove(active)
+    assert await registry.all(SkillQuery()) == ()
+
+
+async def test_concurrent_compare_and_swap_has_one_winner() -> None:
+    registry = InMemorySkillRegistry()
+    pending = make_skill(state=SkillLifecycleState.PENDING_APPROVAL)
+    await registry.put(pending)
+    active = pending.replace(lifecycle=SkillLifecycle())
+    results = await asyncio.gather(
+        registry.replace_lifecycle(LifecycleTransition(previous=pending, current=active)),
+        registry.remove(pending),
+        return_exceptions=True,
+    )
+    assert results[0] is None
+    assert isinstance(results[1], SkillConflictError)
+    assert await registry.get(SkillRef(skill_id=pending.skill_id)) == active
+    with pytest.raises(SkillConflictError, match="changed concurrently"):
+        await registry.replace_lifecycle(LifecycleTransition(previous=pending, current=active))

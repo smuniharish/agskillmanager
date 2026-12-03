@@ -4,17 +4,22 @@
     {
       "id": 1,
       "prompt": "Add governed support-ticket instructions to a plain Python agent without LangChain.",
-      "expected_output": "Async SkillManager registration, discovery and bundle handoff; no framework import."
+      "expected_output": "Async SkillManager(SkillManagerSetup(...)) with single request objects for registration, discovery and bundle handoff; no framework import."
     },
     {
       "id": 2,
       "prompt": "Generate a skill, reject it with feedback, regenerate and require human approval.",
-      "expected_output": "SkillGenerator instance, approval enabled, parent_skill_id lineage, explicit approval."
+      "expected_output": "SkillGenerator instance, approval enabled, pending queue listed with SkillQuery(states=...), parent_skill_id lineage from the REJECTED Skill, explicit ApproveSkillRequest."
     },
     {
       "id": 3,
       "prompt": "Use my existing feedback store and MCP authentication without losing their options.",
-      "expected_output": "Inject fully built collaborators unchanged and preserve caller ownership."
+      "expected_output": "Inject fully built collaborators unchanged through SkillManagerSetup and preserve caller ownership."
+    },
+    {
+      "id": 4,
+      "prompt": "After restarting the service our approved agent skills went back to pending approval. Why?",
+      "expected_output": "Explains that approval evidence lives in the FeedbackManager store bound to skill_id, revision and content digest; the default in-memory store loses it, so configure a persistent feedback store."
     }
   ]
 }

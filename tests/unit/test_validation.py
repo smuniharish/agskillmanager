@@ -1,107 +1,64 @@
 from __future__ import annotations
 
-import builtins
-from datetime import UTC, datetime
-from typing import Any
-
 import pytest
 
 from skill_manager import (
-    DefaultSkillValidator,
-    NoOpSkillObservabilitySink,
-    OptionalDependencyError,
-    SkillGenerationRequest,
-    SkillLifecycleState,
-    SkillObservabilityEvent,
     SkillValidationError,
     SkillYamlDocument,
     dump_skill_yaml,
     parse_skill_yaml,
 )
-from skill_manager._optional import optional_import
-from tests.helpers import StaticGenerator, make_skill
+from skill_manager.validation import load_yaml_mapping, skill_from_mapping
+from tests.helpers import make_skill
 
 
-async def test_yaml_round_trip() -> None:
-    skill = make_skill(tags=("ops",), prompts={"system": "Be brief."})
+async def test_round_trip() -> None:
+    skill = make_skill(prompts={"system": "Résumé."})
     assert await parse_skill_yaml(SkillYamlDocument(content=dump_skill_yaml(skill))) == skill
 
 
 @pytest.mark.parametrize(
     ("content", "message"),
     [
-        ("key: [unclosed", "malformed"),
-        ("- a list", "must be a mapping"),
-        ("kind: skill", "skill_id is required"),
+        ("a: 1\na: 2\n", "duplicate mapping key"),
+        ("a:\n  b: 1\n  b: 2\n", "duplicate mapping key"),
+        ("a:\n  - {c: 1, c: 2}\n", "duplicate mapping key"),
+        ("? [1, 2]\n: x\n", "unhashable"),
+        ("a: [\n", "malformed"),
+        ("- 1\n", "must be a mapping"),
+        ("!!python/object:os.system {}\n", "malformed"),
     ],
 )
-async def test_invalid_yaml_is_rejected(content: str, message: str) -> None:
+def test_yaml_is_parsed_strictly(content: str, message: str) -> None:
     with pytest.raises(SkillValidationError, match=message):
+        load_yaml_mapping(content)
+
+
+def test_merge_keys_are_supported() -> None:
+    assert load_yaml_mapping("base: &b {x: 1}\nother:\n  <<: *b\n  y: 2\n")["other"] == {
+        "x": 1,
+        "y": 2,
+    }
+
+
+async def test_duplicate_skill_id_key_is_rejected() -> None:
+    skill = make_skill()
+    content = dump_skill_yaml(skill) + f"skill_id: {skill.skill_id}\n"
+    with pytest.raises(SkillValidationError, match="duplicate"):
         await parse_skill_yaml(SkillYamlDocument(content=content))
 
 
-async def test_schema_mismatch_and_size_limit() -> None:
-    with pytest.raises(SkillValidationError, match="schema"):
-        await parse_skill_yaml(SkillYamlDocument(content="skill_id: sk_00000000000000000000000000"))
+async def test_size_limit() -> None:
+    content = dump_skill_yaml(make_skill())
     with pytest.raises(SkillValidationError, match="byte document limit"):
-        await parse_skill_yaml(
-            SkillYamlDocument(content=dump_skill_yaml(make_skill()), max_bytes=10)
-        )
+        await parse_skill_yaml(SkillYamlDocument(content=content, max_bytes=10))
 
 
-async def test_yaml_never_executes_tags() -> None:
-    with pytest.raises(SkillValidationError):
-        await parse_skill_yaml(
-            SkillYamlDocument(content="!!python/object/apply:os.system ['echo']")
-        )
-
-
-async def test_default_validator_rejects_active_rejected_revision() -> None:
-    validator = DefaultSkillValidator()
-    skill = make_skill()
-    assert await validator.validate(skill) is skill
-    rejected = skill.model_copy(
-        update={"governance": skill.governance.model_copy(update={"rejection_event_id": "e"})}
-    )
-    with pytest.raises(SkillValidationError):
-        await validator.validate(rejected)
-    pending = make_skill(state=SkillLifecycleState.REJECTED).model_copy(
-        update={"governance": rejected.governance}
-    )
-    assert await validator.validate(pending) is pending
-
-
-async def test_noop_sink_accepts_and_closes() -> None:
-    sink = NoOpSkillObservabilitySink()
-    event = SkillObservabilityEvent("skill.registered", attributes={"a": 1})
-    await sink.emit(event)
-    await sink.aclose()
-    assert event.occurred_at.tzinfo is UTC
-
-
-async def test_generator_name_defaults_to_class_name() -> None:
-    generator = StaticGenerator(make_skill())
-    request = SkillGenerationRequest(input="task")
-    assert generator.name == "StaticGenerator"
-    assert await generator.generate(request) is generator.skill
-    assert request.parent is None
-    assert request.feedback == ()
-
-
-def test_optional_import_names_the_extra(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert optional_import("json", "core").dumps({}) == "{}"
-    real_import = builtins.__import__
-
-    def blocked(name: str, *args: Any, **kwargs: Any) -> Any:
-        if name == "missing_module_for_test":
-            raise ImportError(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", blocked)
-    with pytest.raises(OptionalDependencyError, match=r"agskillmanager\[extra\]"):
-        optional_import("missing_module_for_test", "extra")
-
-
-def test_event_timestamps_are_aware() -> None:
-    moment = datetime(2026, 1, 1, tzinfo=UTC)
-    assert SkillObservabilityEvent("x", occurred_at=moment).occurred_at == moment
+def test_skill_id_is_required_and_errors_hide_values() -> None:
+    document = make_skill().model_dump(mode="json")
+    with pytest.raises(SkillValidationError, match="skill_id is required"):
+        skill_from_mapping({key: value for key, value in document.items() if key != "skill_id"})
+    document["prompts"] = {"api_key": "hunter2-secret"}
+    with pytest.raises(SkillValidationError, match=r"schema version 1\.0") as caught:
+        skill_from_mapping(document)
+    assert "hunter2-secret" not in str(caught.value)

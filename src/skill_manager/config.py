@@ -11,9 +11,11 @@ from mcp_capability_router import Capability, CapabilityType, MCPRuntime
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from refresh_engine import RefreshEngine
 
+from skill_manager._types import Key
 from skill_manager.discovery import DiscoveryProvider
 from skill_manager.observability import SkillObservabilitySink
 from skill_manager.registry import SkillRegistry
+from skill_manager.requests import DEFAULT_MAX_STEPS
 from skill_manager.sources import SkillSource
 from skill_manager.validation import SkillValidator
 
@@ -28,6 +30,8 @@ class SkillManagerConfig(BaseModel):
         max_document_bytes: Largest Skill YAML document a source may supply.
         capability_candidate_limit: Candidates requested from
             `MCPRuntime.retrieve` per required capability name.
+        capability_concurrency: Capability names resolved at the same time
+            while building one bundle.
         capability_type: Only resolve MCP capabilities of this type.
         capability_server_id: Only resolve MCP capabilities from this server.
         capability_filter: Extra predicate every resolved MCP capability must pass.
@@ -35,22 +39,26 @@ class SkillManagerConfig(BaseModel):
         capability_cache_size: Resolved capabilities kept between bundle builds.
         feedback_context_limit: Rejection events passed to a `SkillGenerator`
             when it revises a parent Skill.
+        dependency_max_steps: Candidate selections one dependency resolution
+            may try before giving up, bounding worst-case backtracking.
         error_history_size: Observability and XAI failures retained on
             `SkillManager.observability_errors`.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     allow_agent_skill_creation: bool = True
     require_human_approval: bool = False
     max_document_bytes: int = Field(default=1_000_000, ge=1)
-    capability_candidate_limit: int = Field(default=50, ge=1)
+    capability_candidate_limit: int = Field(default=50, ge=1, le=1000)
+    capability_concurrency: int = Field(default=8, ge=1, le=256)
     capability_type: CapabilityType | None = None
-    capability_server_id: str | None = Field(default=None, min_length=1)
+    capability_server_id: Key | None = None
     capability_filter: Callable[[Capability], bool] | None = None
     include_unhealthy_capabilities: bool = False
     capability_cache_size: int = Field(default=1024, ge=0)
-    feedback_context_limit: int = Field(default=20, ge=0)
+    feedback_context_limit: int = Field(default=20, ge=0, le=1000)
+    dependency_max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=1)
     error_history_size: int = Field(default=100, ge=1)
 
 
@@ -67,7 +75,9 @@ class SkillManagerSetup(BaseModel):
         registry: Catalog; defaults to `InMemorySkillRegistry`.
         discovery: Discovery provider; defaults to an in-memory
             `RetrievalLoomDiscoveryProvider`.
-        validator: Policy validator; defaults to `DefaultSkillValidator`.
+        validator: Application policy run on every registered, generated and
+            loaded Skill; none by default, since the Skill model already
+            enforces schema, lifecycle and governance rules.
         feedback_manager: Records approvals and rejections; defaults to an
             in-memory `FeedbackManager`.
         mcp_runtime: Resolves required MCP capabilities in `build_bundle`.
@@ -80,7 +90,9 @@ class SkillManagerSetup(BaseModel):
         pydantic.ValidationError: If two sources share a ``source_id``.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", arbitrary_types_allowed=True, hide_input_in_errors=True
+    )
 
     config: SkillManagerConfig = Field(default_factory=SkillManagerConfig)
     sources: tuple[SkillSource, ...] = ()

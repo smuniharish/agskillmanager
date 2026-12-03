@@ -3,7 +3,8 @@
 Install with ``pip install 'agskillmanager[postgres]'``. Both classes take one
 config object holding a psycopg ``AsyncConnectionPool``; the caller opens it,
 and the class closes it in ``aclose`` only when configured with
-``owns_pool=True``. Call `ensure_schema` once to create the table and indexes.
+``owns_pool=True``. Call `ensure_schema` once per table to create or upgrade
+the table and its indexes; concurrent calls are serialized by an advisory lock.
 On Windows, run psycopg's async API on a selector event loop:
 ``asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)``.
 """
@@ -15,22 +16,23 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from hashlib import sha256
 from typing import TYPE_CHECKING, Annotated, Any
 
-from pydantic import AfterValidator, BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from skill_manager._optional import optional_import
+from skill_manager._types import SourceId, version_key
 from skill_manager.errors import SkillConflictError, SkillNotFoundError, SkillSourceError
 from skill_manager.models import Skill, SkillLifecycleState
-from skill_manager.registry import SkillRegistry, check_write, latest
-from skill_manager.sources import SkillSource, SourceId
+from skill_manager.registry import SkillRegistry, _check_write, _latest
+from skill_manager.sources import DEFAULT_MAX_DOCUMENTS, SkillSource, SkillSourceSnapshot
 from skill_manager.validation import dump_skill_yaml
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping
+    from collections.abc import AsyncGenerator
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
 
-    from skill_manager.requests import SkillLookup, SkillQuery
+    from skill_manager.requests import LifecycleTransition, SkillLookup, SkillQuery, SkillRef
 
 _psycopg = optional_import("psycopg", "postgres")
 _sql = optional_import("psycopg.sql", "postgres")
@@ -49,7 +51,9 @@ _TableName = Annotated[str, AfterValidator(_check_table)]
 
 
 class _PoolConfig(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", arbitrary_types_allowed=True, hide_input_in_errors=True
+    )
 
     pool: Any
     owns_pool: bool = False
@@ -63,10 +67,15 @@ class PostgresSkillSourceConfig(_PoolConfig):
         source_id: Stable identifier for this source.
         table: Plain SQL table name; created by `ensure_schema`.
         owns_pool: Close ``pool`` in `aclose`.
+        max_document_bytes: Largest document returned; larger ones are
+            reported as errors without being transferred.
+        max_documents: Most documents this source may hold.
     """
 
     source_id: SourceId = "postgres"
     table: _TableName = "skill_manager_documents"
+    max_document_bytes: int = Field(default=1_000_000, ge=1)
+    max_documents: int = Field(default=DEFAULT_MAX_DOCUMENTS, ge=1)
 
 
 class PostgresSkillRegistryConfig(_PoolConfig):
@@ -85,14 +94,18 @@ class PostgresSkillRegistryConfig(_PoolConfig):
 async def _borrow(
     pool: AsyncConnectionPool[Any], message: str
 ) -> AsyncGenerator[AsyncConnection[Any]]:
-    """Borrow a pooled connection, translating database errors into Skill errors."""
+    """Borrow a pooled connection, translating database errors into Skill errors.
+
+    Messages name only the operation and the database error class, never the
+    connection string or the server's message.
+    """
     try:
         async with pool.connection() as connection:
             yield connection
     except _psycopg.errors.UniqueViolation as error:
         raise SkillConflictError("a concurrent write created a second active revision") from error
     except _psycopg.Error as error:
-        raise SkillSourceError(message) from error
+        raise SkillSourceError(f"{message}: {type(error).__name__}") from error
 
 
 class _PoolOwner:
@@ -101,9 +114,15 @@ class _PoolOwner:
         self._owns_pool = config.owns_pool
 
     async def aclose(self) -> None:
-        """Close the pool when this object owns it."""
-        if self._owns_pool:
+        """Close the pool when this object owns it; closing again does nothing."""
+        if self._owns_pool and not self._pool.closed:
             await self._pool.close()
+
+
+async def _schema_lock(connection: AsyncConnection[Any], table: str) -> None:
+    await connection.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", ("skill_manager:" + table,)
+    )
 
 
 class PostgresSkillSource(_PoolOwner, SkillSource):
@@ -112,13 +131,16 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
     Several sources can share a table under different ``source_id`` values.
 
     Args:
-        config: The pool, source identifier and table.
+        config: The pool, source identifier, table and limits.
     """
 
     def __init__(self, config: PostgresSkillSourceConfig) -> None:
         super().__init__(config)
         self._source_id = config.source_id
+        self._table_name = config.table
         self._table = _sql.Identifier(config.table)
+        self._max_bytes = config.max_document_bytes
+        self._max_documents = config.max_documents
 
     @property
     def source_id(self) -> str:
@@ -127,26 +149,40 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
 
     async def ensure_schema(self) -> None:
         """Create the document table if it does not exist."""
-        await self._execute(
-            "CREATE TABLE IF NOT EXISTS {table} ("
-            " source_id text NOT NULL,"
-            " skill_id text NOT NULL,"
-            " document text NOT NULL,"
-            " updated_at timestamptz NOT NULL DEFAULT now(),"
-            " PRIMARY KEY (source_id, skill_id))",
-            (),
-            "cannot create the Skill document table",
-        )
+        async with (
+            _borrow(self._pool, "cannot create the Skill document table") as connection,
+            connection.transaction(),
+        ):
+            await _schema_lock(connection, self._table_name)
+            await connection.execute(
+                self._sql(
+                    "CREATE TABLE IF NOT EXISTS {table} ("
+                    " source_id text NOT NULL,"
+                    " skill_id text NOT NULL,"
+                    " document text NOT NULL,"
+                    " updated_at timestamptz NOT NULL DEFAULT now(),"
+                    " PRIMARY KEY (source_id, skill_id))"
+                )
+            )
 
-    async def load(self) -> Mapping[str, str]:
+    async def load(self) -> SkillSourceSnapshot:
         """Return every document of this source, keyed by Skill ID."""
         rows = await self._execute(
-            "SELECT skill_id, document FROM {table} WHERE source_id = %s ORDER BY skill_id",
-            (self._source_id,),
+            "SELECT skill_id, CASE WHEN octet_length(document) <= %s THEN document END"
+            " FROM {table} WHERE source_id = %s ORDER BY skill_id LIMIT %s",
+            (self._max_bytes, self._source_id, self._max_documents + 1),
             f"cannot load PostgreSQL Skill source {self._source_id!r}",
             fetch=True,
         )
-        return dict(rows)
+        if len(rows) > self._max_documents:
+            raise SkillSourceError(
+                f"Skill source {self._source_id!r} holds more than {self._max_documents} documents"
+            )
+        too_large = f"exceeds the {self._max_bytes}-byte document limit"
+        return SkillSourceSnapshot(
+            documents={key: document for key, document in rows if document is not None},
+            errors={key: too_large for key, document in rows if document is None},
+        )
 
     async def save(self, skill: Skill) -> None:
         """Insert or replace the document of ``skill``."""
@@ -158,27 +194,33 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
             f"cannot persist Skill {skill.skill_id!r}",
         )
 
-    async def delete(self, skill_id: str) -> None:
-        """Delete the document of ``skill_id``, if present."""
+    async def delete(self, ref: SkillRef) -> None:
+        """Delete the document of ``ref.skill_id``, if present."""
         await self._execute(
             "DELETE FROM {table} WHERE source_id = %s AND skill_id = %s",
-            (self._source_id, skill_id),
-            f"cannot delete Skill {skill_id!r}",
+            (self._source_id, ref.skill_id),
+            f"cannot delete Skill {ref.skill_id!r}",
         )
 
     async def _execute(
         self, query: str, params: tuple[Any, ...], message: str, *, fetch: bool = False
     ) -> list[Any]:
         async with _borrow(self._pool, message) as connection:
-            cursor = await connection.execute(_sql.SQL(query).format(table=self._table), params)
+            cursor = await connection.execute(self._sql(query), params)
             return await cursor.fetchall() if fetch else []
+
+    def _sql(self, query: str) -> Any:
+        return _sql.SQL(query).format(table=self._table)
 
 
 class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
     """Shared Skill catalog in PostgreSQL, safe across processes.
 
-    A partial unique index guarantees one ``ACTIVE`` revision per name and
-    version, even under concurrent writers; a lost race raises
+    Every write is a database-side compare-and-swap: an upsert only replaces a
+    lower revision or an identical document, and lifecycle changes and
+    removals only apply to the exact stored document the caller decided
+    against. A partial unique index on name and canonical version guarantees
+    one ``ACTIVE`` revision per Skill version. A lost race raises
     `SkillConflictError`.
 
     Args:
@@ -187,79 +229,117 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
 
     def __init__(self, config: PostgresSkillRegistryConfig) -> None:
         super().__init__(config)
+        self._table_name = config.table
         self._table = _sql.Identifier(config.table)
-        self._active_index = _sql.Identifier(
-            f"sm_active_{sha256(config.table.encode('ascii')).hexdigest()[:32]}"
-        )
+        digest = sha256(config.table.encode("ascii")).hexdigest()[:32]
+        self._active_index = _sql.Identifier(f"sm_active_v2_{digest}")
+        self._legacy_index = _sql.Identifier(f"sm_active_{digest}")
 
     async def ensure_schema(self) -> None:
-        """Create the catalog table and its indexes if they do not exist."""
-        statements = (
-            "CREATE TABLE IF NOT EXISTS {table} ("
-            " skill_id text PRIMARY KEY,"
-            " name text NOT NULL,"
-            " version text NOT NULL,"
-            " revision integer NOT NULL,"
-            " state text NOT NULL,"
-            " document jsonb NOT NULL)",
-            "CREATE UNIQUE INDEX IF NOT EXISTS {active} ON {table} (name, version)"
-            " WHERE state = 'ACTIVE'",
-        )
-        async with self._connection() as connection:
-            for statement in statements:
+        """Create the catalog table and its indexes, upgrading a 2.x table in place.
+
+        A 2.x table gains the ``version_key`` column, filled from each row's
+        version, and its exact-version active index is replaced by one on the
+        canonical version.
+        """
+        async with self._connection() as connection, connection.transaction():
+            await _schema_lock(connection, self._table_name)
+            await connection.execute(
+                self._sql(
+                    "CREATE TABLE IF NOT EXISTS {table} ("
+                    " skill_id text PRIMARY KEY,"
+                    " name text NOT NULL,"
+                    " version text NOT NULL,"
+                    " version_key text,"
+                    " revision integer NOT NULL,"
+                    " state text NOT NULL,"
+                    " document jsonb NOT NULL)"
+                )
+            )
+            await connection.execute(
+                self._sql("ALTER TABLE {table} ADD COLUMN IF NOT EXISTS version_key text")
+            )
+            cursor = await connection.execute(
+                self._sql("SELECT skill_id, version FROM {table} WHERE version_key IS NULL")
+            )
+            backfill = [
+                (version_key(version), skill_id) for skill_id, version in await cursor.fetchall()
+            ]
+            if backfill:
+                async with connection.cursor() as update:
+                    await update.executemany(
+                        self._sql("UPDATE {table} SET version_key = %s WHERE skill_id = %s"),
+                        backfill,
+                    )
+            for statement in (
+                "ALTER TABLE {table} ALTER COLUMN version_key SET NOT NULL",
+                "CREATE UNIQUE INDEX IF NOT EXISTS {active} ON {table} (name, version_key)"
+                " WHERE state = 'ACTIVE'",
+                "DROP INDEX IF EXISTS {legacy}",
+            ):
                 await connection.execute(self._sql(statement))
 
     async def put(self, skill: Skill) -> None:
-        """Insert or idempotently rewrite one revision."""
+        """Insert, upgrade or idempotently rewrite one Skill."""
         async with self._connection() as connection, connection.transaction():
             await self._check(connection, skill, lock=True)
-            await connection.execute(
+            cursor = await connection.execute(
                 self._sql(
-                    "INSERT INTO {table} (skill_id, name, version, revision, state, document)"
-                    " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (skill_id) DO UPDATE SET"
+                    "INSERT INTO {table}"
+                    " (skill_id, name, version, version_key, revision, state, document)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (skill_id) DO UPDATE SET"
                     " revision = EXCLUDED.revision, state = EXCLUDED.state,"
                     " document = EXCLUDED.document"
+                    " WHERE {table}.name = EXCLUDED.name AND {table}.version = EXCLUDED.version"
+                    " AND ({table}.revision < EXCLUDED.revision"
+                    " OR {table}.document = EXCLUDED.document)"
+                    " RETURNING 1"
                 ),
                 (
                     skill.skill_id,
                     skill.metadata.name,
                     skill.metadata.version,
+                    version_key(skill.metadata.version),
                     skill.revision,
                     skill.lifecycle.state.value,
-                    _Jsonb(skill.model_dump(mode="json")),
+                    _document(skill),
                 ),
             )
+            if await cursor.fetchone() is None:
+                raise SkillConflictError(f"Skill {skill.skill_id!r} changed concurrently")
 
     async def check_put(self, skill: Skill) -> None:
         """Validate a write without applying it."""
         async with self._connection() as connection:
             await self._check(connection, skill, lock=False)
 
-    async def get(self, skill_id: str) -> Skill:
+    async def get(self, ref: SkillRef) -> Skill:
         """Return a Skill by ID."""
-        rows = await self._fetch("SELECT document FROM {table} WHERE skill_id = %s", (skill_id,))
+        rows = await self._fetch(
+            "SELECT document FROM {table} WHERE skill_id = %s", (ref.skill_id,)
+        )
         if not rows:
-            raise SkillNotFoundError(f"Skill {skill_id!r} was not found")
+            raise SkillNotFoundError(f"Skill {ref.skill_id!r} was not found")
         return Skill.model_validate(rows[0][0])
 
     async def by_name(self, lookup: SkillLookup) -> Skill:
         """Return the active Skill with a name and optional exact version."""
-        name, version = lookup.name, lookup.version
+        key = None if lookup.version is None else version_key(lookup.version)
         rows = await self._fetch(
             "SELECT document FROM {table} WHERE name = %s AND state = %s"
-            " AND (%s::text IS NULL OR version = %s)",
-            (name, _ACTIVE, version, version),
+            " AND (%s::text IS NULL OR version_key = %s)",
+            (lookup.name, _ACTIVE, key, key),
         )
         if not rows:
-            raise SkillNotFoundError(f"Skill {name!r} version {version!r} was not found")
-        return latest(Skill.model_validate(row[0]) for row in rows)
+            raise SkillNotFoundError(
+                f"Skill {lookup.name!r} version {lookup.version!r} was not found"
+            )
+        return _latest(Skill.model_validate(row[0]) for row in rows)
 
-    async def all(self, query: SkillQuery | None = None) -> tuple[Skill, ...]:
-        """Return every Skill, filtered by lifecycle state and origin inside PostgreSQL."""
-        states = None if query is None or query.states is None else [s.value for s in query.states]
-        origins = (
-            None if query is None or query.origins is None else [o.value for o in query.origins]
-        )
+    async def all(self, query: SkillQuery) -> tuple[Skill, ...]:
+        """Return every Skill matching ``query``, filtered inside PostgreSQL and sorted by ID."""
+        states = None if query.states is None else [s.value for s in query.states]
+        origins = None if query.origins is None else [o.value for o in query.origins]
         rows = await self._fetch(
             "SELECT document FROM {table} WHERE (%s::text[] IS NULL OR state = ANY(%s))"
             " AND (%s::text[] IS NULL OR document->'provenance'->>'origin' = ANY(%s))"
@@ -268,42 +348,42 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
         )
         return tuple(Skill.model_validate(row[0]) for row in rows)
 
-    async def remove(self, skill_id: str) -> Skill:
-        """Remove and return one revision."""
-        rows = await self._fetch(
-            "DELETE FROM {table} WHERE skill_id = %s RETURNING document", (skill_id,)
-        )
-        if not rows:
-            raise SkillNotFoundError(f"Skill {skill_id!r} was not found")
-        return Skill.model_validate(rows[0][0])
-
-    async def replace_lifecycle(self, skill: Skill) -> None:
-        """Overwrite an existing revision after a lifecycle transition."""
+    async def remove(self, skill: Skill) -> None:
+        """Remove ``skill`` if it is still the stored revision."""
         async with self._connection() as connection, connection.transaction():
             cursor = await connection.execute(
-                self._sql("SELECT 1 FROM {table} WHERE skill_id = %s FOR UPDATE"),
-                (skill.skill_id,),
+                self._sql("DELETE FROM {table} WHERE skill_id = %s AND document = %s RETURNING 1"),
+                (skill.skill_id, _document(skill)),
             )
             if await cursor.fetchone() is None:
-                raise SkillNotFoundError(f"Skill {skill.skill_id!r} was not found")
-            if skill.lifecycle.state is SkillLifecycleState.ACTIVE and await self._peers(
-                connection, skill
-            ):
-                raise SkillConflictError(
-                    f"another active revision already exists for {skill.metadata.name!r}"
-                )
-            await connection.execute(
+                await self._missing_or_conflict(connection, skill.skill_id)
+
+    async def replace_lifecycle(self, transition: LifecycleTransition) -> None:
+        """Store the new lifecycle if the previous revision is still stored."""
+        current = transition.current
+        async with self._connection() as connection, connection.transaction():
+            cursor = await connection.execute(
                 self._sql(
-                    "UPDATE {table} SET revision = %s, state = %s, document = %s"
-                    " WHERE skill_id = %s"
+                    "UPDATE {table} SET state = %s, document = %s"
+                    " WHERE skill_id = %s AND document = %s RETURNING 1"
                 ),
                 (
-                    skill.revision,
-                    skill.lifecycle.state.value,
-                    _Jsonb(skill.model_dump(mode="json")),
-                    skill.skill_id,
+                    current.lifecycle.state.value,
+                    _document(current),
+                    current.skill_id,
+                    _document(transition.previous),
                 ),
             )
+            if await cursor.fetchone() is None:
+                await self._missing_or_conflict(connection, current.skill_id)
+
+    async def _missing_or_conflict(self, connection: AsyncConnection[Any], skill_id: str) -> None:
+        cursor = await connection.execute(
+            self._sql("SELECT 1 FROM {table} WHERE skill_id = %s"), (skill_id,)
+        )
+        if await cursor.fetchone() is None:
+            raise SkillNotFoundError(f"Skill {skill_id!r} was not found")
+        raise SkillConflictError(f"Skill {skill_id!r} changed concurrently")
 
     async def _check(self, connection: AsyncConnection[Any], skill: Skill, *, lock: bool) -> None:
         cursor = await connection.execute(
@@ -316,17 +396,13 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
         )
         row = await cursor.fetchone()
         existing = Skill.model_validate(row[0]) if row is not None else None
-        check_write(existing, skill, await self._peers(connection, skill))
-
-    async def _peers(self, connection: AsyncConnection[Any], skill: Skill) -> list[str]:
         cursor = await connection.execute(
             self._sql(
-                "SELECT skill_id FROM {table} WHERE name = %s AND version = %s"
-                " AND state = %s AND skill_id <> %s"
+                "SELECT skill_id FROM {table} WHERE name = %s AND version_key = %s AND state = %s"
             ),
-            (skill.metadata.name, skill.metadata.version, _ACTIVE, skill.skill_id),
+            (skill.metadata.name, version_key(skill.metadata.version), _ACTIVE),
         )
-        return [row[0] for row in await cursor.fetchall()]
+        _check_write(existing, skill, [peer for (peer,) in await cursor.fetchall()])
 
     async def _fetch(self, query: str, params: tuple[Any, ...]) -> list[Any]:
         async with self._connection() as connection:
@@ -334,10 +410,16 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
             return await cursor.fetchall()
 
     def _sql(self, query: str) -> Any:
-        return _sql.SQL(query).format(table=self._table, active=self._active_index)
+        return _sql.SQL(query).format(
+            table=self._table, active=self._active_index, legacy=self._legacy_index
+        )
 
     def _connection(self) -> AbstractAsyncContextManager[AsyncConnection[Any]]:
         return _borrow(self._pool, "PostgreSQL Skill registry operation failed")
+
+
+def _document(skill: Skill) -> Any:
+    return _Jsonb(skill.model_dump(mode="json"))
 
 
 __all__ = [

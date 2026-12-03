@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
+from feedback_manager import FeedbackManager
 from mcp_capability_router import Capability, CapabilityType, MCPRuntime, RetrieveRequest
 from retrievalloom.contracts.component import ComponentInfo, make_info
 from retrievalloom.contracts.models import EmbeddingModelABC
 
 from skill_manager import (
+    InMemorySkillRegistry,
     Skill,
     SkillCapability,
     SkillDependency,
     SkillGenerationRequest,
     SkillGenerator,
+    SkillGovernance,
     SkillLifecycle,
     SkillLifecycleState,
     SkillMetadata,
@@ -21,12 +25,25 @@ from skill_manager import (
     SkillObservabilitySink,
     SkillOrigin,
     SkillProvenance,
+    SkillRegistry,
     SkillSource,
+    SkillSourceSnapshot,
     dump_skill_yaml,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+    from feedback_manager import (
+        CloseFeedbackRequest,
+        FeedbackEvent,
+        FeedbackIdRequest,
+        SubmitFeedbackRequest,
+    )
+
+    from skill_manager import LifecycleTransition, SkillLookup, SkillQuery, SkillRef
+
+REJECTION_EVENT = "00000000-0000-4000-8000-000000000001"
 
 
 def make_skill(
@@ -43,6 +60,12 @@ def make_skill(
     origin: SkillOrigin = SkillOrigin.HUMAN,
     **values: Any,
 ) -> Skill:
+    governance = values.pop(
+        "governance",
+        SkillGovernance(
+            rejection_event_id=REJECTION_EVENT if state is SkillLifecycleState.REJECTED else None
+        ),
+    )
     return Skill(
         metadata=SkillMetadata(
             name=name,
@@ -55,6 +78,7 @@ def make_skill(
         capabilities=tuple(SkillCapability(name=item) for item in capabilities),
         prompts=dict(prompts or {}),
         lifecycle=SkillLifecycle(state=state),
+        governance=governance,
         provenance=SkillProvenance(origin=origin),
         **values,
     )
@@ -69,40 +93,167 @@ def capability(name: str, capability_id: str | None = None) -> Capability:
     )
 
 
+class Script:
+    """Per-operation failures: a persistent error, or a queue consumed one call at a time.
+
+    A queued ``None`` lets that call succeed.
+    """
+
+    def __init__(self) -> None:
+        self.always: dict[str, Exception] = {}
+        self.queued: dict[str, list[Exception | None]] = {}
+        self.calls: list[str] = []
+
+    def fail(self, operation: str, *outcomes: Exception | None) -> None:
+        self.queued.setdefault(operation, []).extend(outcomes)
+
+    def check(self, operation: str) -> None:
+        self.calls.append(operation)
+        queue = self.queued.get(operation)
+        if queue:
+            outcome = queue.pop(0)
+            if outcome is not None:
+                raise outcome
+            return
+        error = self.always.get(operation)
+        if error is not None:
+            raise error
+
+
 class MemorySource(SkillSource):
-    """A dictionary-backed source whose operations can be made to fail."""
+    """A dictionary-backed source, keyed by locator, whose operations can be made to fail.
+
+    New Skills are stored under their Skill ID; a Skill already stored under another
+    locator is rewritten in place.
+    """
 
     def __init__(
         self, source_id: str = "memory", *, documents: Mapping[str, str] | None = None
     ) -> None:
         self._source_id = source_id
         self.documents: dict[str, str] = dict(documents or {})
-        self.fail_load: Exception | None = None
-        self.fail_save: Exception | None = None
-        self.fail_delete: Exception | None = None
+        self.errors: dict[str, str] = {}
+        self.script = Script()
+        self.save_started = asyncio.Event()
+        self.save_gate: asyncio.Event | None = None
         self.closed = False
 
     @property
     def source_id(self) -> str:
         return self._source_id
 
-    async def load(self) -> Mapping[str, str]:
-        if self.fail_load is not None:
-            raise self.fail_load
-        return dict(self.documents)
+    def _locator(self, skill_id: str) -> str:
+        for locator, text in self.documents.items():
+            if f"skill_id: {skill_id}" in text:
+                return locator
+        return skill_id
+
+    def put(self, skill: Skill, locator: str | None = None) -> None:
+        self.documents[locator or skill.skill_id] = dump_skill_yaml(skill)
+
+    async def load(self) -> SkillSourceSnapshot:
+        self.script.check("load")
+        return SkillSourceSnapshot(documents=self.documents, errors=self.errors)
 
     async def save(self, skill: Skill) -> None:
-        if self.fail_save is not None:
-            raise self.fail_save
-        self.documents[skill.skill_id] = dump_skill_yaml(skill)
+        self.save_started.set()
+        if self.save_gate is not None:
+            await self.save_gate.wait()
+        self.script.check("save")
+        self.documents[self._locator(skill.skill_id)] = dump_skill_yaml(skill)
 
-    async def delete(self, skill_id: str) -> None:
-        if self.fail_delete is not None:
-            raise self.fail_delete
-        self.documents.pop(skill_id, None)
+    async def delete(self, ref: SkillRef) -> None:
+        self.script.check("delete")
+        self.documents.pop(self._locator(ref.skill_id), None)
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+class FlakyRegistry(SkillRegistry):
+    """An `InMemorySkillRegistry` wrapper with scripted failures and a ``get`` barrier."""
+
+    def __init__(self, inner: SkillRegistry | None = None) -> None:
+        self.inner = inner if inner is not None else InMemorySkillRegistry()
+        self.script = Script()
+        self.get_barrier: int = 0
+        self._arrived = 0
+        self._everyone = asyncio.Event()
+        self.closed = False
+
+    async def _gate(self) -> None:
+        if not self.get_barrier:
+            return
+        self._arrived += 1
+        if self._arrived >= self.get_barrier:
+            self.get_barrier = 0
+            self._everyone.set()
+        await self._everyone.wait()
+
+    async def put(self, skill: Skill) -> None:
+        self.script.check("put")
+        await self.inner.put(skill)
+
+    async def check_put(self, skill: Skill) -> None:
+        self.script.check("check_put")
+        await self.inner.check_put(skill)
+
+    async def get(self, ref: SkillRef) -> Skill:
+        self.script.check("get")
+        skill = await self.inner.get(ref)
+        await self._gate()
+        return skill
+
+    async def by_name(self, lookup: SkillLookup) -> Skill:
+        return await self.inner.by_name(lookup)
+
+    async def all(self, query: SkillQuery) -> tuple[Skill, ...]:
+        self.script.check("all")
+        return await self.inner.all(query)
+
+    async def remove(self, skill: Skill) -> None:
+        self.script.check("remove")
+        await self.inner.remove(skill)
+
+    async def replace_lifecycle(self, transition: LifecycleTransition) -> None:
+        self.script.check("replace_lifecycle")
+        await self.inner.replace_lifecycle(transition)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class FlakyFeedback(FeedbackManager):
+    """An in-memory `FeedbackManager` with scripted failures per operation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.script = Script()
+        self.closed = False
+
+    async def submit(self, request: SubmitFeedbackRequest) -> FeedbackEvent:
+        self.script.check("submit")
+        return await super().submit(request)
+
+    async def acknowledge(self, request: FeedbackIdRequest) -> FeedbackEvent:
+        self.script.check("acknowledge")
+        return await super().acknowledge(request)
+
+    async def resolve(self, request: CloseFeedbackRequest) -> FeedbackEvent:
+        self.script.check("resolve")
+        return await super().resolve(request)
+
+    async def reject(self, request: CloseFeedbackRequest) -> FeedbackEvent:
+        self.script.check("reject")
+        return await super().reject(request)
+
+    async def get(self, request: FeedbackIdRequest) -> FeedbackEvent | None:
+        self.script.check("get")
+        return await super().get(request)
+
+    async def aclose(self) -> None:
+        self.closed = True
+        await super().aclose()
 
 
 class RecordingSink(SkillObservabilitySink):
@@ -122,7 +273,7 @@ class RecordingSink(SkillObservabilitySink):
 class StaticGenerator(SkillGenerator):
     """Return a fixed Skill and remember every request."""
 
-    def __init__(self, skill: Skill) -> None:
+    def __init__(self, skill: Any) -> None:
         self.skill = skill
         self.requests: list[SkillGenerationRequest] = []
 
@@ -164,13 +315,18 @@ class KeywordEmbeddingModel(EmbeddingModelABC):
 
 
 class StaticMCPRuntime(MCPRuntime):
-    """An MCPRuntime whose retrieval returns a fixed capability list."""
+    """An MCPRuntime whose retrieval returns a fixed capability list.
+
+    It records the most retrievals that were in flight at once.
+    """
 
     def __init__(self, capabilities: Sequence[Capability] = (), *, error: Exception | None = None):
         super().__init__()
         self.capabilities = list(capabilities)
         self.error = error
         self.requests: list[RetrieveRequest] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
 
     @property
     def queries(self) -> list[str]:
@@ -178,6 +334,13 @@ class StaticMCPRuntime(MCPRuntime):
 
     async def retrieve(self, request: RetrieveRequest) -> list[Capability]:
         self.requests.append(request)
-        if self.error is not None:
-            raise self.error
-        return self.capabilities
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            for _ in range(3):
+                await asyncio.sleep(0)
+            if self.error is not None:
+                raise self.error
+            return self.capabilities
+        finally:
+            self.in_flight -= 1

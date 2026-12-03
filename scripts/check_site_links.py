@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tomllib
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -23,7 +24,8 @@ class Page(HTMLParser):
             self.links.append(href)
 
 
-def broken_links(site: Path) -> list[str]:
+def broken_links(site: Path, base: str = "/") -> list[str]:
+    """Return broken links; root-relative links are resolved below ``base`` (the site URL path)."""
     site = site.resolve()
     pages = {}
     for path in site.rglob("*.html"):
@@ -34,9 +36,16 @@ def broken_links(site: Path) -> list[str]:
     for path, page in sorted(pages.items()):
         for href in page.links:
             parts = urlsplit(href)
-            if parts.scheme or parts.netloc or href.startswith("/"):
+            if parts.scheme or parts.netloc:
                 continue
-            target = (path.parent / unquote(parts.path)).resolve() if parts.path else path
+            if not parts.path:
+                target = path
+            elif parts.path.startswith("/"):
+                local = unquote(parts.path)
+                local = local.removeprefix(base) if local.startswith(base) else local
+                target = (site / local.lstrip("/")).resolve()
+            else:
+                target = (path.parent / unquote(parts.path)).resolve()
             if target.is_dir():
                 target /= "index.html"
             where = path.relative_to(site).as_posix()
@@ -57,7 +66,10 @@ def main() -> int:
     args = parser.parse_args()
     if not args.site.is_dir():
         parser.error("build the documentation first")
-    problems = broken_links(args.site)
+    config = Path("zensical.toml")
+    site_url = tomllib.loads(config.read_text(encoding="utf-8"))["project"].get("site_url", "")
+    base = urlsplit(site_url).path or "/"
+    problems = broken_links(args.site, base if base.endswith("/") else f"{base}/")
     for problem in problems:
         print(problem, file=sys.stderr)
     print(f"{len(problems)} broken internal links.")

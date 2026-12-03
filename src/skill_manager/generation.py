@@ -3,35 +3,33 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Annotated, Any
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from datetime import datetime
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-    from skill_manager.models import Skill
+from skill_manager._frozen import FrozenDict, FrozenJson
+from skill_manager.models import Skill
 
 
-@dataclass(frozen=True, slots=True)
-class SkillFeedback:
+class SkillFeedback(BaseModel):
     """One rejection recorded against a parent Skill revision.
 
     Attributes:
         feedback_id: The feedback-manager event ID.
         payload: The rejection payload, including the reviewer's ``feedback`` text.
-        metadata: Reviewer-supplied metadata.
+        metadata: The event metadata, including the reviewer's metadata.
         created_at: When the rejection was submitted.
     """
 
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+
     feedback_id: str
-    payload: Mapping[str, Any]
-    metadata: Mapping[str, Any]
-    created_at: datetime
+    payload: FrozenJson = Field(default_factory=FrozenDict)
+    metadata: FrozenJson = Field(default_factory=FrozenDict)
+    created_at: AwareDatetime
 
 
-@dataclass(frozen=True, slots=True)
-class SkillGenerationRequest:
+class SkillGenerationRequest(BaseModel):
     """Everything a `SkillGenerator` receives for one generation.
 
     Attributes:
@@ -40,20 +38,25 @@ class SkillGenerationRequest:
         feedback: Rejections of ``parent``, newest first.
     """
 
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", arbitrary_types_allowed=True, hide_input_in_errors=True
+    )
+
     input: Any
     parent: Skill | None = None
-    feedback: tuple[SkillFeedback, ...] = field(default=())
+    feedback: Annotated[tuple[SkillFeedback, ...], Field(max_length=1000)] = ()
 
 
 class SkillGenerator(ABC):
     """Extension point that turns a request into a candidate Skill.
 
     Implement it with any model, agent framework or rule engine.
-    `SkillManager.generate_skill` stamps agent provenance, lineage and the
-    lifecycle state on the result, then validates and registers it, so a
-    generator only needs to produce the Skill content. With the ``langchain``
-    extra, `skill_manager.integrations.langchain.XStructuredSkillGenerator`
-    wraps any LangChain chat model.
+    `SkillManager.generate_skill` stamps a new ID, agent provenance, lineage
+    and the lifecycle state on the result, then validates and registers it, so
+    a generator only needs to produce the Skill content. Generated Skills are
+    never approved implicitly. With the ``langchain`` extra,
+    `skill_manager.integrations.langchain.XStructuredSkillGenerator` wraps any
+    LangChain chat model.
 
     Example:
         ```python
@@ -68,7 +71,10 @@ class SkillGenerator(ABC):
 
     @property
     def name(self) -> str:
-        """Return the provenance source recorded on generated Skills."""
+        """Return the provenance source recorded on generated Skills.
+
+        It must be a single line of at most 2048 characters without URL credentials.
+        """
         return type(self).__name__
 
     @abstractmethod

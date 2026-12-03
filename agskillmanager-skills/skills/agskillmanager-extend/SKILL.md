@@ -23,11 +23,14 @@ Use existing async ABC seams. Never introduce a second lifecycle or storage faca
 1. Inspect the current public ABC and its async signatures. Choose the narrowest
    seam; do not patch private manager attributes.
 2. For storage, copy [source_template.py](./assets/source_template.py) and replace
-   dictionary operations with real backend operations. Preserve locator stability,
-   idempotent replacement, source identity and delete behavior.
-3. Run [check_source.py](./scripts/check_source.py) with `module:factory`. For
-   registries, subclass `SkillRegistryContract` and implement `make_registry`
-   returning an empty disposable backend.
+   dictionary operations with real backend operations. `load()` returns a
+   `SkillSourceSnapshot(documents=..., errors=...)`; `save(skill)` replaces
+   atomically; `delete(SkillRef)` ignores unknown IDs. Preserve locator
+   stability, idempotent replacement and source identity.
+3. Run [check_source.py](./scripts/check_source.py) with `module:factory`
+   (add `--registry` to run `SkillRegistryContract`). In pytest, subclass
+   `SkillSourceContract` / `SkillRegistryContract` from `skill_manager.testing`
+   and implement `make_source` / `make_registry` returning an empty disposable backend.
 4. For generation copy [generator_template.py](./assets/generator_template.py).
    Return a validated Skill, consume parent/rejection context and let the manager
    assign governance and lineage.
@@ -51,5 +54,7 @@ NLI implement RetrievalLoom's `EmbeddingModelABC`, `RerankerABC` or `NLIABC` and
 them as `Components` inside
 `RetrievalLoomDiscoveryConfig(setup=EngineSetup(components=Components(...)))`; do not
 add another abstraction. All package extension points are ABCs, and their methods
-take the same request objects as the manager: `DiscoveryProvider.discover(DiscoverSkillsRequest)`,
-`SkillRegistry.by_name(SkillLookup)` and `SkillRegistry.all(SkillQuery | None)`.
+take the same request objects as the manager: `DiscoveryProvider.index(IndexSkillsRequest)`,
+`DiscoveryProvider.discover(DiscoverSkillsRequest)`, `SkillRegistry.get(SkillRef)`,
+`SkillRegistry.by_name(SkillLookup)`, `SkillRegistry.all(SkillQuery)` and
+`SkillRegistry.replace_lifecycle(LifecycleTransition)`.

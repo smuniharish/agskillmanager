@@ -13,28 +13,29 @@ Sources: [examples/](https://github.com/smuniharish/agskillmanager/tree/master/e
 | Script | Demonstrates |
 |---|---|
 | `quickstart.py` | Registration, discovery and dependency bundles |
-| `filesystem_source.py` | Multiple sources and reload |
-| `approval_workflow.py` | Rejection, regeneration, approval and lineage |
+| `filesystem_source.py` | Multiple sources with limits, a persisted review queue, reload and removal |
+| `approval_workflow.py` | Review queue, rejection, regeneration, approval binding and lineage |
 | `semantic_discovery.py` | Custom RetrievalLoom embedding model and reranker |
 | `langchain_embeddings.py` | `LangChainEmbeddingModel` with local embeddings |
 | `custom_framework.py` | Framework-free prompt handoff |
 | `refresh.py` | External resource refresh and scheduling |
 | `xai_decisions.py` | Collect and explain decisions |
-| `customization_matrix.py` | Every `SkillManagerSetup` collaborator plus downstream config objects (RetrievalLoom `EngineSetup`, MCP capability filters, xstructured options, OTel counter) |
+| `customization_matrix.py` | Every `SkillManagerSetup` collaborator (including a custom `SkillValidator`), new limits such as `capability_concurrency` and `dependency_max_steps`, plus downstream config objects (RetrievalLoom `EngineSetup`, MCP capability filters, xstructured options, OTel counter) |
 | `streamlit_catalog.py` | Register, generate, reject, regenerate and approve in a local UI |
 
 The UI's synchronous entry point is a necessary Streamlit boundary. A serialized
 async runner retains the review queue and feedback across reruns. This is a local
-demo, not an authenticated or durable multi-user review service; review state
-uses memory and approved YAML uses the configured directory.
+demo, not an authenticated or durable multi-user review service: pending and
+approved YAML are written to the configured directory, but approval evidence is
+kept in memory, so agent-approved Skills return to review after a restart.
 
 ## Model-backed examples
 
-`llm_skill_generation.py`, `langgraph_agent.py`, `create_agent.py` and
-`deepagents_agent.py` read `EXPLABS_API_KEY` or `OPENAI_API_KEY`.
+`llm_skill_generation.py`, `langgraph_agent.py` and `create_agent.py` read
+`EXPLABS_API_KEY` or `OPENAI_API_KEY`.
 `OPENAI_BASE_URL` and `OPENAI_MODEL` select any OpenAI-compatible endpoint.
 Never commit a populated `.env`; export settings into the shell before running.
-Tests execute all four with scripted chat models; live tests run when a key is present.
+Tests execute all three with scripted chat models; live tests run when a key is present.
 
 ## Local-model discovery
 

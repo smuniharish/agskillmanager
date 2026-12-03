@@ -54,7 +54,6 @@ from xstructured import EnvelopeSpec, ParserConfig
 from skill_manager import (
     ApproveSkillRequest,
     BuildBundleRequest,
-    DefaultSkillValidator,
     DiscoverSkillsRequest,
     FilesystemSkillSource,
     FilesystemSkillSourceConfig,
@@ -62,6 +61,7 @@ from skill_manager import (
     InMemorySkillRegistry,
     RetrievalLoomDiscoveryConfig,
     RetrievalLoomDiscoveryProvider,
+    Skill,
     SkillDiscoveryFilters,
     SkillLifecycleState,
     SkillManager,
@@ -71,6 +71,8 @@ from skill_manager import (
     SkillObservabilitySink,
     SkillOrigin,
     SkillQuery,
+    SkillValidationError,
+    SkillValidator,
 )
 from skill_manager.integrations.langchain import (
     LangChainEmbeddingConfig,
@@ -96,6 +98,15 @@ class FanOutSink(SkillObservabilitySink):
 
     async def aclose(self) -> None:
         await self._otel.aclose()
+
+
+class NoExternalLinksValidator(SkillValidator):
+    """Application policy: instructions may not point agents at external URLs."""
+
+    async def validate(self, skill: Skill) -> Skill:
+        if any("://" in line for line in skill.instructions):
+            raise SkillValidationError("instructions may not reference external URLs")
+        return skill
 
 
 def scripted_generator() -> XStructuredSkillGenerator:
@@ -182,11 +193,14 @@ async def main() -> None:
     config = SkillManagerConfig(
         require_human_approval=True,
         capability_candidate_limit=10,
+        capability_concurrency=4,
         capability_type=CapabilityType.TOOL,
         capability_server_id="tools",
         capability_filter=lambda capability: "deprecated" not in capability.tags,
         include_unhealthy_capabilities=False,
         feedback_context_limit=5,
+        dependency_max_steps=10_000,
+        error_history_size=20,
     )
     try:
         with TemporaryDirectory() as root:
@@ -199,7 +213,7 @@ async def main() -> None:
                 ),
                 registry=InMemorySkillRegistry(),
                 discovery=discovery,
-                validator=DefaultSkillValidator(),
+                validator=NoExternalLinksValidator(),
                 feedback_manager=feedback,
                 mcp_runtime=mcp,
                 refresh_engine=refresh,

@@ -2,37 +2,54 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import Annotated
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
+from pydantic import AfterValidator, AwareDatetime, Field, StrictBool, StrictInt, StrictStr
 
-type SkillObservabilityValue = str | int | float | bool
+from skill_manager._frozen import FREEZE, NO_SECRET_KEYS, FrozenDict
+from skill_manager._types import Key
+from skill_manager.models import FrozenModel
 
 
-@dataclass(frozen=True, slots=True)
-class SkillObservabilityEvent:
+def _finite(value: float) -> float:
+    if not math.isfinite(value):
+        raise ValueError("attribute values must be finite")
+    return value
+
+
+type SkillObservabilityValue = (
+    StrictBool
+    | StrictInt
+    | Annotated[float, AfterValidator(_finite)]
+    | Annotated[StrictStr, Field(max_length=4096)]
+)
+
+
+class SkillObservabilityEvent(FrozenModel):
     """One sanitized Skill lifecycle event.
 
     Attributes:
-        name: Dotted event name, for example ``skill.registered``.
+        name: Dotted lowercase event name, for example ``skill.registered``.
         occurred_at: Timezone-aware time the event happened.
-        attributes: Scalar, non-secret event attributes.
+        attributes: Up to 64 scalar attributes without credential-like keys.
     """
 
-    name: str
-    occurred_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-    attributes: Mapping[str, SkillObservabilityValue] = field(default_factory=dict)
+    name: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$", max_length=128)]
+    occurred_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+    attributes: Annotated[
+        Mapping[Key, SkillObservabilityValue], Field(max_length=64), NO_SECRET_KEYS, FREEZE
+    ] = Field(default_factory=FrozenDict)
 
 
 class SkillObservabilitySink(ABC):
     """Application-owned destination for Skill lifecycle telemetry.
 
     `SkillManager` awaits `emit` after each lifecycle operation. A failing sink
-    never interrupts the operation; the error is kept on
+    never interrupts the operation; the event name and error type are kept on
     `SkillManager.observability_errors`.
 
     Example:

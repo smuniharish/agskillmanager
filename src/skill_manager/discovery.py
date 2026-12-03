@@ -22,15 +22,18 @@ from retrievalloom import (
     TextRepresentation,
 )
 
+from skill_manager._types import version_key
 from skill_manager.errors import SkillDiscoveryError
 from skill_manager.models import Skill, SkillLifecycleState
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from retrievalloom import FilterExpression, IngestReport
 
-    from skill_manager.requests import DiscoverSkillsRequest, SkillDiscoveryFilters
+    from skill_manager.requests import (
+        DiscoverSkillsRequest,
+        IndexSkillsRequest,
+        SkillDiscoveryFilters,
+    )
 
 _FILTER_FIELDS = {"name": "name", "version": "version", "tag": "tags", "capability": "capabilities"}
 _FAILED_OUTCOMES = frozenset({"rejected", "failed"})
@@ -42,16 +45,18 @@ class DiscoveryProvider(ABC):
     """Extension point for indexed, bounded Skill discovery.
 
     `SkillManager` keeps the provider's index in sync with the catalog and calls
-    `discover` from `SkillManager.discover`.
+    `discover` from `SkillManager.discover`. The manager validates every
+    result: Skills that are unknown, inactive, filtered out or repeated are
+    dropped, and at most ``top_k`` are returned, so a provider only ranks.
     """
 
     @abstractmethod
-    async def index(self, skills: Sequence[Skill]) -> None:
+    async def index(self, request: IndexSkillsRequest) -> None:
         """Replace the discoverable catalog snapshot."""
 
     @abstractmethod
     async def discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
-        """Return at most ``request.top_k`` active candidates."""
+        """Return active candidates, most relevant first."""
 
     async def aclose(self) -> None:  # noqa: B027
         """Release resources the provider owns; the default does nothing."""
@@ -76,7 +81,7 @@ def _document(skill: Skill) -> DocumentInput:
         source=SourceDescriptor(uri=f"skill://{skill.skill_id}", title=skill.metadata.name),
         metadata={
             "name": skill.metadata.name,
-            "version": skill.metadata.version,
+            "version": version_key(skill.metadata.version),
             "tags": list(skill.metadata.tags),
             "capabilities": [capability.name for capability in skill.capabilities],
         },
@@ -85,10 +90,10 @@ def _document(skill: Skill) -> DocumentInput:
 
 
 def _filter_expression(filters: SkillDiscoveryFilters) -> FilterExpression | None:
-    clauses = [
-        Eq(field=_FILTER_FIELDS[key], value=value)
-        for key, value in filters.model_dump(exclude_none=True).items()
-    ]
+    values = filters.model_dump(exclude_none=True)
+    if "version" in values:
+        values["version"] = version_key(values["version"])
+    clauses = [Eq(field=_FILTER_FIELDS[key], value=value) for key, value in values.items()]
     if not clauses:
         return None
     return clauses[0] if len(clauses) == 1 else And(clauses=tuple(clauses))
@@ -176,7 +181,9 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
         )
         self._skills: dict[str, Skill] = {}
         self._lock = asyncio.Lock()
+        self._init_lock = asyncio.Lock()
         self._initialized = False
+        self._closed = False
 
     @property
     def config(self) -> RetrievalLoomDiscoveryConfig:
@@ -194,18 +201,27 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
         return self._config.scope
 
     async def _ready(self) -> None:
-        if not self._initialized:
-            try:
-                await self._engine.initialize()
-            except Exception as error:
-                raise SkillDiscoveryError("RetrievalLoom engine failed to initialize") from error
-            self._initialized = True
+        if self._closed:
+            raise SkillDiscoveryError("the discovery provider is closed")
+        if self._initialized:
+            return
+        async with self._init_lock:
+            if self._closed:
+                raise SkillDiscoveryError("the discovery provider is closed")
+            if not self._initialized:
+                try:
+                    await self._engine.initialize()
+                except Exception as error:
+                    raise SkillDiscoveryError(
+                        f"RetrievalLoom engine failed to initialize: {type(error).__name__}"
+                    ) from error
+                self._initialized = True
 
-    async def index(self, skills: Sequence[Skill]) -> None:
+    async def index(self, request: IndexSkillsRequest) -> None:
         """Ingest new and changed active Skills and delete Skills no longer active."""
         active = {
             skill.skill_id: skill
-            for skill in skills
+            for skill in request.skills
             if skill.lifecycle.state is SkillLifecycleState.ACTIVE
         }
         config = self._config
@@ -237,14 +253,16 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
                 raise
             except Exception as error:
                 raise SkillDiscoveryError(
-                    "RetrievalLoom could not index the Skill catalog"
+                    f"RetrievalLoom could not index the Skill catalog: {type(error).__name__}"
                 ) from error
             self._skills = active
 
     async def discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
         """Return at most ``request.top_k`` active Skills in RetrievalLoom relevance order."""
+        if self._closed:
+            raise SkillDiscoveryError("the discovery provider is closed")
         skills = self._skills
-        if not request.query.strip():
+        if not request.query:
             matches = sorted(
                 (skill for skill in skills.values() if request.matches(skill)),
                 key=lambda skill: skill.skill_id,
@@ -265,7 +283,9 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
                 )
             )
         except Exception as error:
-            raise SkillDiscoveryError("RetrievalLoom Skill retrieval failed") from error
+            raise SkillDiscoveryError(
+                f"RetrievalLoom Skill retrieval failed: {type(error).__name__}"
+            ) from error
         ranked: dict[str, Skill] = {}
         for evidence in result.evidence:
             for source in evidence.sources:
@@ -277,9 +297,16 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
         return list(ranked.values())
 
     async def aclose(self) -> None:
-        """Close the engine if the provider created it."""
-        if self._owns_engine:
-            await self._engine.close()
+        """Close the engine if the provider created it; closing again does nothing.
+
+        Waits for a running `index` first. Later operations raise `SkillDiscoveryError`.
+        """
+        async with self._lock, self._init_lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._owns_engine:
+                await self._engine.close()
 
 
 __all__ = [

@@ -6,15 +6,19 @@ Install with ``pip install 'agskillmanager[langchain]'``.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from retrievalloom.contracts.component import ComponentInfo, make_info
 from retrievalloom.contracts.models import EmbeddingModelABC
 
+from skill_manager._frozen import FREEZE, FrozenDict, thaw
 from skill_manager._optional import optional_import
-from skill_manager.errors import SkillGenerationError
+from skill_manager._types import Key, Label
+from skill_manager.errors import SkillDiscoveryError, SkillGenerationError
 from skill_manager.generation import SkillGenerationRequest, SkillGenerator
 from skill_manager.models import (
     FrozenModel,
@@ -29,11 +33,21 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 _xstructured = optional_import("xstructured", "langchain")
+_Embeddings = optional_import("langchain_core.embeddings", "langchain").Embeddings
+_Runnable = optional_import("langchain_core.runnables", "langchain").Runnable
 _RESERVED_OPTIONS = frozenset({"schema", "multiple", "multiple_envelopes", "repair"})
 
 
 class _Config(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", arbitrary_types_allowed=True, hide_input_in_errors=True
+    )
+
+
+def _instance(value: Any, expected: type, label: str) -> Any:
+    if not isinstance(value, expected):
+        raise ValueError(f"{label} must be a LangChain {expected.__name__}")
+    return value
 
 
 class LangChainEmbeddingConfig(_Config):
@@ -49,8 +63,13 @@ class LangChainEmbeddingConfig(_Config):
 
     embeddings: Any
     dimensions: int = Field(ge=1)
-    model_identity: str | None = Field(default=None, min_length=1)
-    version: str = Field(default="1", min_length=1)
+    model_identity: Label | None = None
+    version: Key = "1"
+
+    @field_validator("embeddings")
+    @classmethod
+    def _embeddings(cls, value: Any) -> Any:
+        return _instance(value, _Embeddings, "embeddings")
 
 
 class XStructuredSkillGeneratorConfig(_Config):
@@ -62,21 +81,32 @@ class XStructuredSkillGeneratorConfig(_Config):
         name: Provenance source recorded on generated Skills.
         options: Any other `xstructured.with_xstructured_output` keyword
             option, such as ``parser_config``, ``repair_config``,
-            ``schema_options``, ``envelope``, ``renderer`` or ``observer``.
+            ``schema_options``, ``envelope``, ``renderer`` or ``observer``;
+            stored as a read-only mapping.
     """
 
     runnable: Any
     repair: Any = None
-    name: str = Field(default="xstructured", min_length=1)
-    options: dict[str, Any] = Field(default_factory=dict)
+    name: Key = "xstructured"
+    options: Mapping[str, Any] = Field(default_factory=lambda: MappingProxyType({}))
+
+    @field_validator("runnable")
+    @classmethod
+    def _runnable(cls, value: Any) -> Any:
+        return _instance(value, _Runnable, "runnable")
+
+    @field_validator("repair")
+    @classmethod
+    def _repair(cls, value: Any) -> Any:
+        return None if value is None else _instance(value, _Runnable, "repair")
 
     @field_validator("options")
     @classmethod
-    def _no_reserved_options(cls, value: dict[str, Any]) -> dict[str, Any]:
+    def _no_reserved_options(cls, value: Mapping[str, Any]) -> Mapping[str, Any]:
         reserved = sorted(_RESERVED_OPTIONS & set(value))
         if reserved:
             raise ValueError(f"options may not set {reserved}; they are managed by the generator")
-        return value
+        return MappingProxyType(dict(value))
 
 
 class LangChainEmbeddingModel(EmbeddingModelABC):
@@ -85,7 +115,9 @@ class LangChainEmbeddingModel(EmbeddingModelABC):
     Pass it as ``Components(embedding=...)`` in the RetrievalLoom ``EngineSetup``
     of `RetrievalLoomDiscoveryProvider`
     to add dense semantic search to Skill discovery. The adapter calls the
-    asynchronous ``aembed_documents`` and ``aembed_query`` methods.
+    asynchronous ``aembed_documents`` and ``aembed_query`` methods and checks
+    that every answer holds one vector per text, of the configured dimensions,
+    with finite values; a violation raises `SkillDiscoveryError`.
 
     Args:
         config: The embeddings, their dimensions and identity.
@@ -114,18 +146,37 @@ class LangChainEmbeddingModel(EmbeddingModelABC):
 
     async def embed_documents(self, texts: Sequence[str]) -> Sequence[Sequence[float]]:
         """Embed Skill documents."""
-        return await self._embeddings.aembed_documents(list(texts))
+        if not texts:
+            return []
+        vectors = await self._embeddings.aembed_documents(list(texts))
+        if not isinstance(vectors, list) or len(vectors) != len(texts):
+            raise SkillDiscoveryError("the embeddings did not return one vector per text")
+        return [self._vector(vector) for vector in vectors]
 
     async def embed_query(self, text: str) -> Sequence[float]:
         """Embed a discovery query."""
-        return await self._embeddings.aembed_query(text)
+        return self._vector(await self._embeddings.aembed_query(text))
+
+    def _vector(self, vector: Any) -> list[float]:
+        if not isinstance(vector, (list, tuple)) or len(vector) != self._dimensions:
+            raise SkillDiscoveryError(
+                f"the embeddings returned a vector without {self._dimensions} dimensions"
+            )
+        values: list[float] = []
+        for value in vector:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise SkillDiscoveryError("the embeddings returned a non-numeric value")
+            if not math.isfinite(value):
+                raise SkillDiscoveryError("the embeddings returned a non-finite value")
+            values.append(float(value))
+        return values
 
 
 def _feedback_payload(request: SkillGenerationRequest) -> list[dict[str, Any]]:
     return [
         {
-            "feedback": dict(item.payload),
-            "metadata": dict(item.metadata),
+            "feedback": thaw(item.payload),
+            "metadata": thaw(item.metadata),
             "created_at": item.created_at.isoformat(),
         }
         for item in request.feedback
@@ -144,7 +195,7 @@ class _SkillDraft(FrozenModel):
     dependencies: tuple[SkillDependency, ...] = ()
     capabilities: tuple[SkillCapability, ...] = ()
     resources: tuple[SkillReference, ...] = ()
-    prompts: dict[str, str] = Field(default_factory=dict)
+    prompts: Annotated[Mapping[str, str], FREEZE] = Field(default_factory=FrozenDict)
 
     @model_validator(mode="after")
     def validate_as_skill(self) -> _SkillDraft:
