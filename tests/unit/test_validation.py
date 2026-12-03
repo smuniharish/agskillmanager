@@ -14,6 +14,7 @@ from skill_manager import (
     SkillLifecycleState,
     SkillObservabilityEvent,
     SkillValidationError,
+    SkillYamlDocument,
     dump_skill_yaml,
     parse_skill_yaml,
 )
@@ -23,7 +24,7 @@ from tests.helpers import StaticGenerator, make_skill
 
 async def test_yaml_round_trip() -> None:
     skill = make_skill(tags=("ops",), prompts={"system": "Be brief."})
-    assert await parse_skill_yaml(dump_skill_yaml(skill)) == skill
+    assert await parse_skill_yaml(SkillYamlDocument(content=dump_skill_yaml(skill))) == skill
 
 
 @pytest.mark.parametrize(
@@ -36,19 +37,23 @@ async def test_yaml_round_trip() -> None:
 )
 async def test_invalid_yaml_is_rejected(content: str, message: str) -> None:
     with pytest.raises(SkillValidationError, match=message):
-        await parse_skill_yaml(content)
+        await parse_skill_yaml(SkillYamlDocument(content=content))
 
 
 async def test_schema_mismatch_and_size_limit() -> None:
     with pytest.raises(SkillValidationError, match="schema"):
-        await parse_skill_yaml("skill_id: sk_00000000000000000000000000")
+        await parse_skill_yaml(SkillYamlDocument(content="skill_id: sk_00000000000000000000000000"))
     with pytest.raises(SkillValidationError, match="byte document limit"):
-        await parse_skill_yaml(dump_skill_yaml(make_skill()), max_bytes=10)
+        await parse_skill_yaml(
+            SkillYamlDocument(content=dump_skill_yaml(make_skill()), max_bytes=10)
+        )
 
 
 async def test_yaml_never_executes_tags() -> None:
     with pytest.raises(SkillValidationError):
-        await parse_skill_yaml("!!python/object/apply:os.system ['echo']")
+        await parse_skill_yaml(
+            SkillYamlDocument(content="!!python/object/apply:os.system ['echo']")
+        )
 
 
 async def test_default_validator_rejects_active_rejected_revision() -> None:

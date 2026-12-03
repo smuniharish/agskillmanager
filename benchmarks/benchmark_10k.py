@@ -7,7 +7,12 @@ import json
 import time
 import tracemalloc
 
-from skill_manager import RetrievalLoomDiscoveryProvider, Skill, SkillMetadata
+from skill_manager import (
+    DiscoverSkillsRequest,
+    RetrievalLoomDiscoveryProvider,
+    Skill,
+    SkillMetadata,
+)
 
 
 async def main() -> None:
@@ -31,10 +36,12 @@ async def main() -> None:
         await discovery.index(skills)
         index = time.perf_counter() - start
         start = time.perf_counter()
-        matches = await discovery.discover("support tasks", top_k=10)
+        matches = await discovery.discover(DiscoverSkillsRequest(query="support tasks", top_k=10))
         query = time.perf_counter() - start
         start = time.perf_counter()
-        await asyncio.gather(*(discovery.discover("support tasks") for _ in range(100)))
+        await asyncio.gather(
+            *(discovery.discover(DiscoverSkillsRequest(query="support tasks")) for _ in range(100))
+        )
         concurrent = time.perf_counter() - start
     finally:
         await discovery.aclose()

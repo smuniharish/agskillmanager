@@ -9,13 +9,15 @@ from refresh_engine import (
     DiscoveryResult,
     PlanAction,
     RefreshEngine,
+    RefreshEngineConfig,
+    RefreshMode,
     RefreshRequest,
     Resource,
     ResourceSnapshot,
     ResourceSource,
 )
 
-from skill_manager import SkillManager
+from skill_manager import ScheduleRefreshRequest, SkillManager, SkillManagerSetup
 
 
 class CatalogResources(ResourceSource):
@@ -36,12 +38,12 @@ async def apply_refresh(
 
 
 async def main() -> None:
-    engine = RefreshEngine(CatalogResources(), apply_refresh)
+    engine = RefreshEngine(RefreshEngineConfig(source=CatalogResources(), operation=apply_refresh))
     try:
-        async with SkillManager(refresh_engine=engine) as manager:
-            result = await manager.refresh()
+        async with SkillManager(SkillManagerSetup(refresh_engine=engine)) as manager:
+            result = await manager.refresh(RefreshRequest(mode=RefreshMode.FULL))
             show("Refresh status", result.status.value if result is not None else "source-only")
-            await manager.schedule_refresh(3600)
+            await manager.schedule_refresh(ScheduleRefreshRequest(interval=3600))
     finally:
         await engine.close()
 

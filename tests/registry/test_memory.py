@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from skill_manager import InMemorySkillRegistry, SkillConflictError, SkillLifecycleState
+from skill_manager import (
+    InMemorySkillRegistry,
+    SkillConflictError,
+    SkillLifecycleState,
+    SkillLookup,
+)
 from skill_manager.registry import SkillRegistry, check_write, latest
 from skill_manager.testing import SkillRegistryContract
 from tests.helpers import make_skill
@@ -39,5 +44,5 @@ async def test_removing_one_of_two_revisions_keeps_the_other() -> None:
     await registry.put(active)
     await registry.put(pending)
     await registry.remove(pending.skill_id)
-    assert await registry.by_name(active.metadata.name) == active
+    assert await registry.by_name(SkillLookup(name=active.metadata.name)) == active
     await registry.aclose()

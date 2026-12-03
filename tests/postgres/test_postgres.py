@@ -10,9 +10,16 @@ import pytest
 from psycopg import OperationalError, errors, sql
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
+from pydantic import ValidationError
 
 from skill_manager import SkillConflictError, SkillSourceError
-from skill_manager.postgres import PostgresSkillRegistry, PostgresSkillSource, _borrow
+from skill_manager.postgres import (
+    PostgresSkillRegistry,
+    PostgresSkillRegistryConfig,
+    PostgresSkillSource,
+    PostgresSkillSourceConfig,
+    _borrow,
+)
 from skill_manager.testing import SkillRegistryContract, SkillSourceContract
 from tests.helpers import make_skill
 
@@ -45,7 +52,11 @@ class TestPostgresRegistry(SkillRegistryContract):
         assert DSN
         pool = AsyncConnectionPool(DSN, open=False)
         await pool.open(wait=True)
-        registry = OwnedRegistry(pool, table=f"test_registry_{uuid4().hex}", owns_pool=True)
+        registry = OwnedRegistry(
+            PostgresSkillRegistryConfig(
+                pool=pool, table=f"test_registry_{uuid4().hex}", owns_pool=True
+            )
+        )
         await registry.ensure_schema()
         return registry
 
@@ -58,7 +69,12 @@ class TestPostgresSource(SkillSourceContract):
         assert DSN
         pool = AsyncConnectionPool(DSN, open=False)
         await pool.open(wait=True)
-        source = OwnedSource(pool, table=f"test_source_{uuid4().hex}", owns_pool=True)
+        source = OwnedSource(
+            PostgresSkillSourceConfig(
+                pool=pool, table=f"test_source_{uuid4().hex}", source_id="db", owns_pool=True
+            )
+        )
+        assert source.source_id == "db"
         await source.ensure_schema()
         return source
 
@@ -66,10 +82,10 @@ class TestPostgresSource(SkillSourceContract):
 def test_table_identifiers() -> None:
     pool = AsyncConnectionPool(open=False)
     for bad in ("", "a; DROP TABLE users", "x" * 64, "public.skills"):
-        with pytest.raises(ValueError, match="identifier"):
-            PostgresSkillSource(pool, table=bad)
-        with pytest.raises(ValueError, match="identifier"):
-            PostgresSkillRegistry(pool, table=bad)
+        with pytest.raises(ValidationError, match="identifier"):
+            PostgresSkillSourceConfig(pool=pool, table=bad)
+        with pytest.raises(ValidationError, match="identifier"):
+            PostgresSkillRegistryConfig(pool=pool, table=bad)
 
 
 @pytest.mark.parametrize(
@@ -98,8 +114,8 @@ async def test_database_errors_are_translated(
 
 async def test_borrowed_pool_is_not_closed() -> None:
     pool = AsyncConnectionPool(open=False)
-    await PostgresSkillSource(pool).aclose()
-    await PostgresSkillRegistry(pool).aclose()
+    await PostgresSkillSource(PostgresSkillSourceConfig(pool=pool)).aclose()
+    await PostgresSkillRegistry(PostgresSkillRegistryConfig(pool=pool)).aclose()
     await pool.close()
 
 
@@ -109,7 +125,7 @@ def test_long_table_names_keep_the_active_revision_index() -> None:
         assert DSN
         async with AsyncConnectionPool(DSN, open=False) as pool:
             table = f"test_{uuid4().hex}_{'x' * 25}"
-            registry = OwnedRegistry(pool, table=table)
+            registry = OwnedRegistry(PostgresSkillRegistryConfig(pool=pool, table=table))
             await registry.ensure_schema()
             try:
                 await registry.ensure_schema()

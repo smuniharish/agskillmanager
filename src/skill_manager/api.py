@@ -4,20 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Hashable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Self
 from uuid import UUID
 
-from agxai import DecisionType, EvidenceType, XAIRuntime
+from agxai import DecisionInput, DecisionType, EvidenceInput, EvidenceType
 from feedback_manager import (
+    CloseFeedbackRequest,
     FeedbackCategory,
     FeedbackEvent,
+    FeedbackIdRequest,
     FeedbackManager,
     FeedbackManagerError,
     FeedbackQuery,
@@ -25,24 +25,22 @@ from feedback_manager import (
     FeedbackStatus,
     FeedbackTarget,
     FeedbackTargetType,
+    SubmitFeedbackRequest,
 )
-from mcp_capability_router import Capability, MCPCapabilityRouterError, MCPRuntime
+from mcp_capability_router import Capability, MCPCapabilityRouterError, RetrieveRequest
 from pydantic import ValidationError
 from refresh_engine import (
     AsyncScheduler,
-    EventPublisher,
-    RefreshEngine,
     RefreshError,
-    RefreshMode,
+    RefreshRequest,
     RefreshResult,
     RefreshStatus,
-    ResourceSelector,
     TriggerSource,
 )
 
 from skill_manager._xai import record_decision
-from skill_manager.config import SkillManagerConfig
-from skill_manager.discovery import DiscoveryProvider, RetrievalLoomDiscoveryProvider
+from skill_manager.config import SkillManagerSetup
+from skill_manager.discovery import RetrievalLoomDiscoveryProvider
 from skill_manager.errors import (
     CapabilityResolutionError,
     SkillApprovalError,
@@ -56,7 +54,7 @@ from skill_manager.errors import (
     SkillRejectionError,
     SkillSourceError,
 )
-from skill_manager.generation import SkillFeedback, SkillGenerationRequest, SkillGenerator
+from skill_manager.generation import SkillFeedback, SkillGenerationRequest
 from skill_manager.models import (
     Skill,
     SkillBundle,
@@ -68,31 +66,37 @@ from skill_manager.models import (
 from skill_manager.observability import (
     NoOpSkillObservabilitySink,
     SkillObservabilityEvent,
-    SkillObservabilitySink,
     SkillObservabilityValue,
 )
-from skill_manager.registry import InMemorySkillRegistry, SkillRegistry
+from skill_manager.registry import InMemorySkillRegistry
+from skill_manager.requests import (
+    ApproveSkillRequest,
+    BuildBundleRequest,
+    DiscoverSkillsRequest,
+    GenerateSkillRequest,
+    LoadSkillRequest,
+    RegisterSkillRequest,
+    RejectSkillRequest,
+    ResolveDependenciesRequest,
+    ScheduleRefreshRequest,
+    SkillDiscoveryFilters,
+    SkillLookup,
+    SkillQuery,
+    SkillYamlDocument,
+)
 from skill_manager.resolution import resolve_dependencies
-from skill_manager.validation import DefaultSkillValidator, SkillValidator, parse_skill_yaml
+from skill_manager.validation import DefaultSkillValidator, parse_skill_yaml
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Hashable, Mapping, Sequence
+
     from skill_manager.sources import SkillSource
 
 logger = logging.getLogger(__name__)
-_SECRET_KEY = re.compile(r"(?:secret|password|token|credential|api[_-]?key|authorization)", re.I)
 _SKILL_TARGET = FeedbackTargetType("skill")
-
-
-def _reject_secret_keys(metadata: Mapping[str, Any]) -> None:
-    for key, value in metadata.items():
-        if _SECRET_KEY.search(key):
-            raise SkillGovernanceError("feedback metadata may not contain credential-like keys")
-        if isinstance(value, Mapping):
-            _reject_secret_keys(value)
-        elif isinstance(value, (tuple, list)):
-            for item in value:
-                if isinstance(item, Mapping):
-                    _reject_secret_keys(item)
+_NO_FILTERS = SkillDiscoveryFilters()
+_ACTIVE = SkillQuery(states=frozenset({SkillLifecycleState.ACTIVE}))
+_PENDING = SkillQuery(states=frozenset({SkillLifecycleState.PENDING_APPROVAL}))
 
 
 class _KeyedLocks:
@@ -117,64 +121,47 @@ class SkillManager:
     The manager validates, stores, discovers, governs and composes Skills. It
     never executes a Skill or runs an agent, so it works with LangGraph, CrewAI,
     Agno or plain Python alike. Every collaborator is an injected, fully built
-    instance, so each downstream package keeps all of its own options.
+    instance, so each downstream package keeps all of its own options, and
+    every operation takes one validated request object.
 
     Use it as an async context manager, or call `aclose` when done:
 
     ```python
-    async with SkillManager(sources=[FilesystemSkillSource("skills")]) as manager:
-        skill = await manager.load("summarize-ticket")
+    source = FilesystemSkillSource(FilesystemSkillSourceConfig(root="skills"))
+    async with SkillManager(SkillManagerSetup(sources=(source,))) as manager:
+        skill = await manager.load(LoadSkillRequest(name_or_skill_id="summarize-ticket"))
     ```
 
     Args:
-        sources: Skill sources; the first is the default write target.
-        registry: Catalog; defaults to `InMemorySkillRegistry`.
-        discovery: Discovery provider; defaults to an in-memory
-            `RetrievalLoomDiscoveryProvider` that the manager owns and closes.
-        validator: Policy validator; defaults to `DefaultSkillValidator`.
-        config: Policy switches and limits.
-        feedback_manager: Records approvals and rejections; defaults to an
-            in-memory `FeedbackManager` that the manager owns and closes.
-        mcp_runtime: Resolves required MCP capabilities in `build_bundle`.
-        refresh_engine: Refreshed before sources are reloaded in `refresh`.
-        xai_runtime: Receives evidence and decisions for generation,
-            approval, rejection and bundle composition.
-        observability_sink: Receives sanitized lifecycle events.
-
-    Raises:
-        ValueError: If two sources share a ``source_id``.
+        setup: Policy and collaborators; every default when omitted. The
+            manager owns and closes only the defaults it creates.
     """
 
-    def __init__(
-        self,
-        *,
-        sources: Iterable[SkillSource] = (),
-        registry: SkillRegistry | None = None,
-        discovery: DiscoveryProvider | None = None,
-        validator: SkillValidator | None = None,
-        config: SkillManagerConfig | None = None,
-        feedback_manager: FeedbackManager | None = None,
-        mcp_runtime: MCPRuntime | None = None,
-        refresh_engine: RefreshEngine | None = None,
-        xai_runtime: XAIRuntime | None = None,
-        observability_sink: SkillObservabilitySink | None = None,
-    ) -> None:
-        self.config = config if config is not None else SkillManagerConfig()
-        self._sources = tuple(sources)
+    def __init__(self, setup: SkillManagerSetup | None = None) -> None:
+        setup = setup if setup is not None else SkillManagerSetup()
+        self.setup = setup
+        self.config = setup.config
+        self._sources = setup.sources
         self._source_by_id = {source.source_id: source for source in self._sources}
-        if len(self._source_by_id) != len(self._sources):
-            raise ValueError("Skill source IDs must be unique")
-        self._registry = registry if registry is not None else InMemorySkillRegistry()
-        self._owns_discovery = discovery is None
-        self._discovery = discovery if discovery is not None else RetrievalLoomDiscoveryProvider()
-        self._validator = validator if validator is not None else DefaultSkillValidator()
-        self._owns_feedback = feedback_manager is None
-        self._feedback = feedback_manager if feedback_manager is not None else FeedbackManager()
-        self._mcp_runtime = mcp_runtime
-        self._refresh_engine = refresh_engine
-        self._xai = xai_runtime
+        self._registry = setup.registry if setup.registry is not None else InMemorySkillRegistry()
+        self._owns_discovery = setup.discovery is None
+        self._discovery = (
+            setup.discovery if setup.discovery is not None else RetrievalLoomDiscoveryProvider()
+        )
+        self._validator = (
+            setup.validator if setup.validator is not None else DefaultSkillValidator()
+        )
+        self._owns_feedback = setup.feedback_manager is None
+        self._feedback = (
+            setup.feedback_manager if setup.feedback_manager is not None else FeedbackManager()
+        )
+        self._mcp_runtime = setup.mcp_runtime
+        self._refresh_engine = setup.refresh_engine
+        self._xai = setup.xai_runtime
         self._observability = (
-            observability_sink if observability_sink is not None else NoOpSkillObservabilitySink()
+            setup.observability_sink
+            if setup.observability_sink is not None
+            else NoOpSkillObservabilitySink()
         )
         self._observability_errors: deque[Exception] = deque(maxlen=self.config.error_history_size)
         self._source_errors: dict[str, str] = {}
@@ -216,7 +203,7 @@ class SkillManager:
         """Return recent sink and XAI failures that did not interrupt Skill operations."""
         return tuple(self._observability_errors)
 
-    async def load(self, name_or_skill_id: str, *, version: str | None = None) -> Skill:
+    async def load(self, request: LoadSkillRequest) -> Skill:
         """Return a Skill by immutable ID, or the active Skill with a name and optional version.
 
         Raises:
@@ -225,10 +212,11 @@ class SkillManager:
                 so the Skill may exist in the unreadable source.
         """
         await self._ensure_loaded()
+        key = request.name_or_skill_id
         try:
-            if name_or_skill_id.startswith("sk_"):
-                return await self._registry.get(name_or_skill_id)
-            return await self._registry.by_name(name_or_skill_id, version)
+            if key.startswith("sk_"):
+                return await self._registry.get(key)
+            return await self._registry.by_name(SkillLookup(name=key, version=request.version))
         except SkillNotFoundError:
             if self._source_errors:
                 raise SkillSourceError(
@@ -236,41 +224,25 @@ class SkillManager:
                 ) from None
             raise
 
-    async def discover(
-        self,
-        query: str,
-        *,
-        top_k: int = 5,
-        filters: Mapping[str, Any] | None = None,
-    ) -> list[Skill]:
-        """Return at most ``top_k`` active Skills ranked for ``query``.
-
-        Args:
-            query: Natural-language task description.
-            top_k: Maximum number of Skills.
-            filters: Exact ``name``, ``version``, ``tag`` or ``capability`` filters.
-        """
+    async def discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
+        """Return at most ``request.top_k`` active Skills ranked for ``request.query``."""
         await self._ensure_loaded()
         await self._reindex_if_needed()
-        matches = await self._discovery.discover(query, top_k=top_k, filters=filters)
+        matches = await self._discovery.discover(request)
         await self._emit(
             "skill.discovery.completed",
-            query_length=len(query),
-            requested_top_k=top_k,
+            query_length=len(request.query),
+            requested_top_k=request.top_k,
             result_count=len(matches),
-            filtered=bool(filters),
+            filtered=request.filters != _NO_FILTERS,
         )
         return matches
 
-    async def register_skill(self, skill: Skill, *, source_id: str | None = None) -> Skill:
+    async def register_skill(self, request: RegisterSkillRequest) -> Skill:
         """Validate, govern, register and persist one Skill revision.
 
         Agent Skills are held in ``PENDING_APPROVAL`` when human approval is
         required; pending revisions stay in the registry until they are approved.
-
-        Args:
-            skill: The revision to register.
-            source_id: Source to persist to; defaults to the first source.
 
         Returns:
             The registered Skill, with its governed lifecycle state.
@@ -283,6 +255,7 @@ class SkillManager:
             SkillSourceError: If persistence fails.
         """
         await self._ensure_loaded()
+        skill = request.skill
         if skill.provenance.origin is SkillOrigin.AGENT:
             self._require_agent_creation()
             if self.config.require_human_approval:
@@ -294,7 +267,7 @@ class SkillManager:
                     "agent Skill must be ACTIVE when human approval is disabled"
                 )
         skill = await self._validator.validate(skill)
-        source = self._select_source(source_id)
+        source = self._select_source(request.source_id)
         await self._write(
             skill, source, persist=skill.lifecycle.state is not SkillLifecycleState.PENDING_APPROVAL
         )
@@ -313,35 +286,27 @@ class SkillManager:
         )
         return skill
 
-    async def generate_skill(
-        self,
-        generator: SkillGenerator,
-        input: Any,
-        *,
-        parent_skill_id: str | None = None,
-        source_id: str | None = None,
-    ) -> Skill:
+    async def generate_skill(self, request: GenerateSkillRequest) -> Skill:
         """Generate, govern and register an agent Skill.
 
         With ``parent_skill_id``, the generator also receives the parent revision
         and its recorded rejections, and the result becomes the next revision
         in the parent's lineage.
 
-        Args:
-            generator: Produces the candidate Skill.
-            input: Task description passed to the generator.
-            parent_skill_id: Rejected revision to improve.
-            source_id: Source to persist to; defaults to the first source.
-
         Raises:
             SkillCreationDisabledError: If agent Skills are disabled.
             SkillGenerationError: If the generator cannot produce a Skill.
         """
         self._require_agent_creation()
-        parent = await self.load(parent_skill_id) if parent_skill_id is not None else None
+        generator, parent_skill_id = request.generator, request.parent_skill_id
+        parent = (
+            await self.load(LoadSkillRequest(name_or_skill_id=parent_skill_id))
+            if parent_skill_id is not None
+            else None
+        )
         feedback = await self._rejections(parent) if parent is not None else ()
         candidate = await generator.generate(
-            SkillGenerationRequest(input=input, parent=parent, feedback=feedback)
+            SkillGenerationRequest(input=request.input, parent=parent, feedback=feedback)
         )
         lineage = (parent.skill_id,) if parent is not None else ()
         candidate = candidate.model_copy(
@@ -359,7 +324,9 @@ class SkillManager:
                 "governance": SkillGovernance(),
             }
         )
-        skill = await self.register_skill(candidate, source_id=source_id)
+        skill = await self.register_skill(
+            RegisterSkillRequest(skill=candidate, source_id=request.source_id)
+        )
         await self._explain(
             "generate_skill",
             decision_type=DecisionType.CUSTOM,
@@ -373,14 +340,7 @@ class SkillManager:
         )
         return skill
 
-    async def approve_skill(
-        self,
-        skill_id: str,
-        *,
-        reviewer: str | None = None,
-        reason: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> Skill:
+    async def approve_skill(self, request: ApproveSkillRequest) -> Skill:
         """Record a human approval and activate a ``PENDING_APPROVAL`` Skill.
 
         The approval is submitted to feedback-manager, the active revision is
@@ -389,21 +349,11 @@ class SkillManager:
 
         Raises:
             SkillLifecycleError: If the Skill is not pending.
-            SkillGovernanceError: If ``metadata`` contains credential-like keys.
             SkillApprovalError: If feedback or persistence fails.
         """
-        return await self._decide(
-            skill_id, approve=True, reviewer=reviewer, reason=reason, metadata=metadata
-        )
+        return await self._decide(request, approve=True, reason=request.reason)
 
-    async def reject_skill(
-        self,
-        skill_id: str,
-        *,
-        feedback: str,
-        reviewer: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> Skill:
+    async def reject_skill(self, request: RejectSkillRequest) -> Skill:
         """Record a human rejection and retain the ``REJECTED`` revision for audit.
 
         The ``feedback`` text is later passed to a `SkillGenerator` through
@@ -411,31 +361,18 @@ class SkillManager:
 
         Raises:
             SkillLifecycleError: If the Skill is not pending.
-            SkillRejectionError: If ``feedback`` is empty, or feedback or persistence fails.
+            SkillRejectionError: If feedback or persistence fails.
         """
-        if not feedback.strip():
-            raise SkillRejectionError("rejection feedback must not be empty")
-        return await self._decide(
-            skill_id, approve=False, reviewer=reviewer, reason=feedback, metadata=metadata
-        )
+        return await self._decide(request, approve=False, reason=request.feedback)
 
-    async def list_skills(
-        self,
-        *,
-        states: Iterable[SkillLifecycleState] | None = None,
-        origins: Iterable[SkillOrigin] | None = None,
-    ) -> tuple[Skill, ...]:
+    async def list_skills(self, request: SkillQuery | None = None) -> tuple[Skill, ...]:
         """Return registered revisions, optionally filtered by lifecycle state and origin."""
         await self._ensure_loaded()
-        skills = await self._registry.all(states=states)
-        if origins is None:
-            return skills
-        wanted = frozenset(origins)
-        return tuple(skill for skill in skills if skill.provenance.origin in wanted)
+        return await self._registry.all(request)
 
     async def list_pending_skills(self) -> tuple[Skill, ...]:
         """Return the review queue: every ``PENDING_APPROVAL`` revision."""
-        return await self.list_skills(states={SkillLifecycleState.PENDING_APPROVAL})
+        return await self.list_skills(_PENDING)
 
     async def remove_skill(self, skill_id: str) -> None:
         """Delete a non-rejected revision from its source and the catalog.
@@ -456,30 +393,29 @@ class SkillManager:
             self._mark_index_dirty()
         await self._emit("skill.removed", skill_id=skill_id, skill_name=skill.metadata.name)
 
-    async def build_bundle(self, skills: Iterable[Skill | str]) -> SkillBundle:
+    async def build_bundle(self, request: BuildBundleRequest) -> SkillBundle:
         """Resolve dependencies and MCP capabilities into a `SkillBundle`.
 
-        Args:
-            skills: Root Skills, or their IDs or names.
-
         Raises:
-            SkillBundleError: If no root is given, a root is not ``ACTIVE``, or
-                two Skills define the same prompt key differently.
+            SkillBundleError: If a root is not ``ACTIVE``, or two Skills define
+                the same prompt key differently.
             SkillDependencyError: If a dependency cannot be resolved.
             CapabilityResolutionError: If a required capability is unavailable.
         """
         roots: list[Skill] = []
-        for item in skills:
-            root = await self.load(item if isinstance(item, str) else item.skill_id)
+        for item in request.skills:
+            root = await self.load(
+                LoadSkillRequest(name_or_skill_id=item if isinstance(item, str) else item.skill_id)
+            )
             if root.lifecycle.state is not SkillLifecycleState.ACTIVE:
                 raise SkillBundleError(
                     f"Skill {root.skill_id!r} is {root.lifecycle.state.value}, not ACTIVE"
                 )
             roots.append(root)
-        if not roots:
-            raise SkillBundleError("at least one active Skill is required")
-        catalog = await self._registry.all(states={SkillLifecycleState.ACTIVE})
-        resolved = resolve_dependencies(roots, catalog)
+        catalog = await self._registry.all(_ACTIVE)
+        resolved = resolve_dependencies(
+            ResolveDependenciesRequest(roots=tuple(roots), catalog=catalog)
+        )
         prompts: dict[str, str] = {}
         for skill in resolved:
             for key, value in skill.prompts.items():
@@ -496,7 +432,10 @@ class SkillManager:
                 resources=tuple(res for skill in resolved for res in skill.resources),
                 prompts=prompts,
                 provenance=tuple(skill.provenance for skill in resolved),
-                metadata={"root_skill_ids": ",".join(skill.skill_id for skill in roots)},
+                metadata={
+                    **request.metadata,
+                    "root_skill_ids": ",".join(skill.skill_id for skill in roots),
+                },
             )
         except ValidationError as error:
             raise SkillBundleError("resolved Skills do not form a valid SkillBundle") from error
@@ -516,20 +455,12 @@ class SkillManager:
         )
         return bundle
 
-    async def refresh(
-        self,
-        *,
-        mode: RefreshMode | None = None,
-        resource_ids: str | Iterable[str] = (),
-        selector: ResourceSelector | None = None,
-        trigger: TriggerSource = TriggerSource.MANUAL,
-        metadata: Mapping[str, Any] | None = None,
-        correlation_id: str | None = None,
-    ) -> RefreshResult | None:
+    async def refresh(self, request: RefreshRequest | None = None) -> RefreshResult | None:
         """Run the refresh engine, if any, then reload every Skill source.
 
-        All arguments are passed to `RefreshEngine.refresh`. Healthy sources are
-        committed even when another source fails.
+        ``request`` is passed to `RefreshEngine.refresh`; an incremental manual
+        refresh by default. Healthy sources are committed even when another
+        source fails.
 
         Returns:
             The refresh-engine result, or None without a refresh engine.
@@ -541,12 +472,7 @@ class SkillManager:
         if self._refresh_engine is not None:
             try:
                 result = await self._refresh_engine.refresh(
-                    mode=mode,
-                    resource_ids=resource_ids,
-                    selector=selector,
-                    trigger=trigger,
-                    metadata=metadata,
-                    correlation_id=correlation_id,
+                    request if request is not None else RefreshRequest()
                 )
             except RefreshError as error:
                 raise SkillSourceError("refresh-engine refresh failed") from error
@@ -570,14 +496,11 @@ class SkillManager:
             )
         return result
 
-    async def schedule_refresh(
-        self,
-        interval: float,
-        *,
-        run_immediately: bool = False,
-        events: EventPublisher | None = None,
-    ) -> AsyncScheduler:
+    async def schedule_refresh(self, request: ScheduleRefreshRequest) -> AsyncScheduler:
         """Start a refresh-engine `AsyncScheduler` that calls `refresh` every ``interval`` seconds.
+
+        Each scheduled refresh sends a ``SCHEDULED`` `RefreshRequest` with the
+        request's ``mode`` and ``metadata``.
 
         The manager owns the scheduler and stops it in `aclose`.
 
@@ -589,10 +512,19 @@ class SkillManager:
                 raise SkillGovernanceError("a scheduled refresh is already running")
 
             async def scheduled_refresh() -> None:
-                await self.refresh(trigger=TriggerSource.SCHEDULED)
+                await self.refresh(
+                    RefreshRequest(
+                        mode=request.mode,
+                        trigger=TriggerSource.SCHEDULED,
+                        metadata=request.metadata,
+                    )
+                )
 
             scheduler = AsyncScheduler(
-                scheduled_refresh, interval, events=events, run_immediately=run_immediately
+                scheduled_refresh,
+                request.interval,
+                events=request.events,
+                run_immediately=request.run_immediately,
             )
             await scheduler.start()
             self._scheduler = scheduler
@@ -614,17 +546,14 @@ class SkillManager:
 
     async def _decide(
         self,
-        skill_id: str,
+        request: ApproveSkillRequest | RejectSkillRequest,
         *,
         approve: bool,
-        reviewer: str | None,
         reason: str | None,
-        metadata: Mapping[str, Any] | None,
     ) -> Skill:
         failure = SkillApprovalError if approve else SkillRejectionError
         decision = "approved" if approve else "rejected"
-        details = dict(metadata or {})
-        _reject_secret_keys(details)
+        skill_id, reviewer = request.skill_id, request.reviewer
         await self._ensure_loaded()
         async with self._lifecycle_locks(skill_id):
             skill = await self._registry.get(skill_id)
@@ -634,14 +563,21 @@ class SkillManager:
                 self._require_agent_creation()
             try:
                 event = await self._feedback.submit(
-                    source=FeedbackSource.HUMAN,
-                    category=FeedbackCategory.APPROVAL if approve else FeedbackCategory.REJECTION,
-                    target=FeedbackTarget(type=_SKILL_TARGET, id=skill_id),
-                    payload={"decision": decision, "feedback": reason, "reviewer": reviewer},
-                    metadata={"skill_revision": skill.revision, **details},
+                    SubmitFeedbackRequest(
+                        source=FeedbackSource.HUMAN,
+                        category=FeedbackCategory.APPROVAL
+                        if approve
+                        else FeedbackCategory.REJECTION,
+                        target=FeedbackTarget(type=_SKILL_TARGET, id=skill_id),
+                        payload={"decision": decision, "feedback": reason, "reviewer": reviewer},
+                        metadata={"skill_revision": skill.revision, **request.metadata},
+                        execution_context=request.execution_context,
+                        idempotency_key=request.idempotency_key,
+                    )
                 )
-                await self._feedback.acknowledge(event.feedback_id)
-                await self._feedback.mark_handled(event.feedback_id)
+                handle = FeedbackIdRequest(feedback_id=event.feedback_id)
+                await self._feedback.acknowledge(handle)
+                await self._feedback.mark_handled(handle)
             except FeedbackManagerError as error:
                 raise failure(f"{decision} feedback failed for Skill {skill_id!r}") from error
             event_id = str(event.feedback_id)
@@ -668,10 +604,14 @@ class SkillManager:
             try:
                 if approve:
                     await self._feedback.resolve(
-                        event.feedback_id, resolution={"decision": decision}
+                        CloseFeedbackRequest(
+                            feedback_id=event.feedback_id, resolution={"decision": decision}
+                        )
                     )
                 else:
-                    await self._feedback.reject(event.feedback_id, reason=reason)
+                    await self._feedback.reject(
+                        CloseFeedbackRequest(feedback_id=event.feedback_id, reason=reason)
+                    )
             except FeedbackManagerError as error:
                 await self._replace_lifecycle(skill, previous=updated)
                 raise failure(
@@ -724,7 +664,7 @@ class SkillManager:
         names = sorted({capability.name for skill in skills for capability in skill.capabilities})
         if not names:
             return {}
-        runtime = self._mcp_runtime
+        runtime, config = self._mcp_runtime, self.config
         if runtime is None:
             raise CapabilityResolutionError(
                 "Skills require MCP capabilities but no MCPRuntime was configured"
@@ -738,7 +678,14 @@ class SkillManager:
             epoch = self._capability_epoch
             try:
                 candidates = await runtime.retrieve(
-                    name, limit=self.config.capability_candidate_limit
+                    RetrieveRequest(
+                        query=name,
+                        type=config.capability_type,
+                        server_id=config.capability_server_id,
+                        limit=config.capability_candidate_limit,
+                        where=config.capability_filter,
+                        include_unhealthy=config.include_unhealthy_capabilities,
+                    )
                 )
             except MCPCapabilityRouterError as error:
                 raise CapabilityResolutionError(
@@ -748,9 +695,9 @@ class SkillManager:
             if not matches:
                 raise CapabilityResolutionError(f"required capability {name!r} was not found")
             selected = min(matches, key=lambda item: item.capability_id)
-            if epoch == self._capability_epoch and self.config.capability_cache_size:
+            if epoch == self._capability_epoch and config.capability_cache_size:
                 self._capabilities[name] = selected
-                while len(self._capabilities) > self.config.capability_cache_size:
+                while len(self._capabilities) > config.capability_cache_size:
                     self._capabilities.popitem(last=False)
             return name, (selected,)
 
@@ -806,7 +753,9 @@ class SkillManager:
         return failed
 
     async def _ingest(self, content: str) -> Skill:
-        skill = await parse_skill_yaml(content, max_bytes=self.config.max_document_bytes)
+        skill = await parse_skill_yaml(
+            SkillYamlDocument(content=content, max_bytes=self.config.max_document_bytes)
+        )
         if skill.provenance.origin is SkillOrigin.AGENT:
             self._require_agent_creation()
             if (
@@ -838,7 +787,7 @@ class SkillManager:
             feedback_id = UUID(skill.governance.approval_event_id or "")
         except ValueError:
             return False
-        event = await self._feedback.get(feedback_id)
+        event = await self._feedback.get(FeedbackIdRequest(feedback_id=feedback_id))
         return (
             event is not None
             and event.target.type == _SKILL_TARGET
@@ -954,11 +903,10 @@ class SkillManager:
         try:
             await record_decision(
                 self._xai,
-                action,
-                decision_type=decision_type,
-                evidence_type=evidence_type,
-                summary=summary,
-                metadata=metadata,
+                EvidenceInput(evidence_type=evidence_type, summary=summary, metadata=metadata),
+                DecisionInput(
+                    selected_action=action, decision_type=decision_type, metadata=metadata
+                ),
             )
         except Exception as error:
             # Explanations must never break a Skill operation.

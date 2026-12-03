@@ -14,6 +14,8 @@ from skill_manager.models import Skill, SkillLifecycleState
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from skill_manager.requests import SkillLookup, SkillQuery
+
 
 class SkillRegistry(ABC):
     """Validated Skill catalog used by `SkillManager`.
@@ -43,17 +45,15 @@ class SkillRegistry(ABC):
         """Return a Skill by immutable ID."""
 
     @abstractmethod
-    async def by_name(self, name: str, version: str | None = None) -> Skill:
-        """Return the active Skill with ``name``.
+    async def by_name(self, lookup: SkillLookup) -> Skill:
+        """Return the active Skill with ``lookup.name``.
 
-        Without ``version``, return the highest PEP 440 version.
+        Without ``lookup.version``, return the highest PEP 440 version.
         """
 
     @abstractmethod
-    async def all(
-        self, *, states: Iterable[SkillLifecycleState] | None = None
-    ) -> tuple[Skill, ...]:
-        """Return every Skill, optionally only those in ``states``."""
+    async def all(self, query: SkillQuery | None = None) -> tuple[Skill, ...]:
+        """Return every Skill, optionally only those matching ``query``."""
 
     @abstractmethod
     async def remove(self, skill_id: str) -> Skill:
@@ -139,8 +139,9 @@ class InMemorySkillRegistry(SkillRegistry):
             except KeyError:
                 raise SkillNotFoundError(f"Skill {skill_id!r} was not found") from None
 
-    async def by_name(self, name: str, version: str | None = None) -> Skill:
-        """Return the active Skill with ``name`` and optional exact ``version``."""
+    async def by_name(self, lookup: SkillLookup) -> Skill:
+        """Return the active Skill with a name and optional exact version."""
+        name, version = lookup.name, lookup.version
         async with self._lock:
             matches = [
                 skill
@@ -153,16 +154,13 @@ class InMemorySkillRegistry(SkillRegistry):
             raise SkillNotFoundError(f"Skill {name!r} version {version!r} was not found")
         return latest(matches)
 
-    async def all(
-        self, *, states: Iterable[SkillLifecycleState] | None = None
-    ) -> tuple[Skill, ...]:
-        """Return every Skill, optionally filtered by lifecycle state."""
+    async def all(self, query: SkillQuery | None = None) -> tuple[Skill, ...]:
+        """Return every Skill, optionally filtered by lifecycle state and origin."""
         async with self._lock:
             values = tuple(self._by_id.values())
-        if states is None:
+        if query is None:
             return values
-        wanted = frozenset(states)
-        return tuple(skill for skill in values if skill.lifecycle.state in wanted)
+        return tuple(skill for skill in values if query.matches(skill))
 
     async def remove(self, skill_id: str) -> Skill:
         """Remove and return one revision."""

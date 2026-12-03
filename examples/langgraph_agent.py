@@ -9,7 +9,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
 
-from skill_manager import SkillManager
+from skill_manager import BuildBundleRequest, RegisterSkillRequest, SkillManager
 
 
 class State(BaseModel):
@@ -19,8 +19,8 @@ class State(BaseModel):
 
 async def main() -> None:
     async with chat_model() as model, SkillManager() as manager:
-        await manager.register_skill(sample_skill())
-        bundle = await manager.build_bundle(["summarize-ticket"])
+        await manager.register_skill(RegisterSkillRequest(skill=sample_skill()))
+        bundle = await manager.build_bundle(BuildBundleRequest(skills=("summarize-ticket",)))
 
         async def summarize(state: State) -> dict[str, str]:
             response = await model.ainvoke(

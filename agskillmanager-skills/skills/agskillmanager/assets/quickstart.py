@@ -2,20 +2,28 @@
 
 import asyncio
 
-from skill_manager import Skill, SkillManager, SkillMetadata
+from skill_manager import (
+    BuildBundleRequest,
+    RegisterSkillRequest,
+    Skill,
+    SkillManager,
+    SkillMetadata,
+)
 
 
 async def main() -> None:
     async with SkillManager() as manager:
         skill = await manager.register_skill(
-            Skill(
-                metadata=SkillMetadata(
-                    name="review-ticket", version="1.0.0", description="Review support tickets."
-                ),
-                instructions=("Use verified facts.", "Remove personal information."),
+            RegisterSkillRequest(
+                skill=Skill(
+                    metadata=SkillMetadata(
+                        name="review-ticket", version="1.0.0", description="Review support tickets."
+                    ),
+                    instructions=("Use verified facts.", "Remove personal information."),
+                )
             )
         )
-        bundle = await manager.build_bundle([skill])
+        bundle = await manager.build_bundle(BuildBundleRequest(skills=(skill,)))
         print("\n".join(bundle.instructions))
 
 

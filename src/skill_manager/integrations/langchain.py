@@ -9,7 +9,7 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from retrievalloom.contracts.component import ComponentInfo, make_info
 from retrievalloom.contracts.models import EmbeddingModelABC
 
@@ -28,43 +28,78 @@ from skill_manager.models import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from langchain_core.embeddings import Embeddings
-    from langchain_core.runnables import Runnable
-
 _xstructured = optional_import("xstructured", "langchain")
+_RESERVED_OPTIONS = frozenset({"schema", "multiple", "multiple_envelopes", "repair"})
+
+
+class _Config(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+
+class LangChainEmbeddingConfig(_Config):
+    """The single input of `LangChainEmbeddingModel`.
+
+    Attributes:
+        embeddings: Any LangChain ``Embeddings`` implementation.
+        dimensions: Length of every vector the embeddings return.
+        model_identity: Stable model name; changing it makes RetrievalLoom
+            build a new vector index. Defaults to the embeddings class name.
+        version: Adapter version recorded in the RetrievalLoom fingerprint.
+    """
+
+    embeddings: Any
+    dimensions: int = Field(ge=1)
+    model_identity: str | None = Field(default=None, min_length=1)
+    version: str = Field(default="1", min_length=1)
+
+
+class XStructuredSkillGeneratorConfig(_Config):
+    """The single input of `XStructuredSkillGenerator`.
+
+    Attributes:
+        runnable: The LangChain model or chain, for example ``ChatOpenAI(...)``.
+        repair: Optional runnable that repairs invalid output.
+        name: Provenance source recorded on generated Skills.
+        options: Any other `xstructured.with_xstructured_output` keyword
+            option, such as ``parser_config``, ``repair_config``,
+            ``schema_options``, ``envelope``, ``renderer`` or ``observer``.
+    """
+
+    runnable: Any
+    repair: Any = None
+    name: str = Field(default="xstructured", min_length=1)
+    options: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("options")
+    @classmethod
+    def _no_reserved_options(cls, value: dict[str, Any]) -> dict[str, Any]:
+        reserved = sorted(_RESERVED_OPTIONS & set(value))
+        if reserved:
+            raise ValueError(f"options may not set {reserved}; they are managed by the generator")
+        return value
 
 
 class LangChainEmbeddingModel(EmbeddingModelABC):
     """Adapt any LangChain ``Embeddings`` to a RetrievalLoom embedding model.
 
-    Pass it as ``Components(embedding=...)`` to `RetrievalLoomDiscoveryProvider`
+    Pass it as ``Components(embedding=...)`` in the RetrievalLoom ``EngineSetup``
+    of `RetrievalLoomDiscoveryProvider`
     to add dense semantic search to Skill discovery. The adapter calls the
     asynchronous ``aembed_documents`` and ``aembed_query`` methods.
 
     Args:
-        embeddings: The LangChain embeddings implementation.
-        dimensions: Length of every vector the embeddings return.
-        model_identity: Stable model name; changing it makes RetrievalLoom
-            build a new vector index. Defaults to the embeddings class name.
+        config: The embeddings, their dimensions and identity.
     """
 
-    def __init__(
-        self,
-        embeddings: Embeddings,
-        *,
-        dimensions: int,
-        model_identity: str | None = None,
-    ) -> None:
-        if dimensions < 1:
-            raise ValueError("dimensions must be at least 1")
-        self._embeddings = embeddings
-        self._dimensions = dimensions
+    def __init__(self, config: LangChainEmbeddingConfig) -> None:
+        self._embeddings = config.embeddings
+        self._dimensions = config.dimensions
         self._info = make_info(
             component="embedding",
             implementation="langchain",
-            version="1",
-            model_identity=model_identity or type(embeddings).__name__,
-            dimensions=dimensions,
+            version=config.version,
+            model_identity=config.model_identity or type(config.embeddings).__name__,
+            dimensions=config.dimensions,
         )
 
     @property
@@ -135,27 +170,19 @@ class XStructuredSkillGenerator(SkillGenerator):
     otherwise. Model and transport errors propagate unchanged.
 
     Args:
-        runnable: The model or chain, for example ``ChatOpenAI(...)``.
-        repair: Optional runnable that repairs invalid output.
-        **options: Any other `xstructured.with_xstructured_output` option,
-            such as ``parser_config``, ``repair_config`` or ``observer``.
+        config: The runnable, repair runnable and xstructured options.
     """
 
-    def __init__(
-        self,
-        runnable: Runnable[Any, Any],
-        *,
-        repair: Runnable[Any, Any] | None = None,
-        **options: Any,
-    ) -> None:
+    def __init__(self, config: XStructuredSkillGeneratorConfig) -> None:
+        self._name = config.name
         self._structured = _xstructured.with_xstructured_output(
-            runnable, _SkillDraft, repair=repair, **options
+            config.runnable, _SkillDraft, repair=config.repair, **config.options
         )
 
     @property
     def name(self) -> str:
-        """Return ``xstructured``."""
-        return "xstructured"
+        """Return the configured provenance source, ``xstructured`` by default."""
+        return self._name
 
     async def generate(self, request: SkillGenerationRequest) -> Skill:
         """Run the structured runnable and return the extracted Skill."""
@@ -181,4 +208,9 @@ class XStructuredSkillGenerator(SkillGenerator):
         )
 
 
-__all__ = ["LangChainEmbeddingModel", "XStructuredSkillGenerator"]
+__all__ = [
+    "LangChainEmbeddingConfig",
+    "LangChainEmbeddingModel",
+    "XStructuredSkillGenerator",
+    "XStructuredSkillGeneratorConfig",
+]

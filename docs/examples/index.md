@@ -20,7 +20,7 @@ Sources: [examples/](https://github.com/smuniharish/agskillmanager/tree/master/e
 | `custom_framework.py` | Framework-free prompt handoff |
 | `refresh.py` | External resource refresh and scheduling |
 | `xai_decisions.py` | Collect and explain decisions |
-| `customization_matrix.py` | Every constructor collaborator |
+| `customization_matrix.py` | Every `SkillManagerSetup` collaborator plus downstream config objects (RetrievalLoom `EngineSetup`, MCP capability filters, xstructured options, OTel counter) |
 | `streamlit_catalog.py` | Register, generate, reject, regenerate and approve in a local UI |
 
 The UI's synchronous entry point is a necessary Streamlit boundary. A serialized
@@ -40,7 +40,8 @@ Tests execute all four with scripted chat models; live tests run when a key is p
 
 `local_models_discovery.py` adds dense search with bge-m3, reranking with
 bge-reranker-v2-m3 and claim checking with an NLI model (default
-`deberta-base-long-nli`; set `NLI_MODEL` to another folder under `models/nli/`).
+`UltraBERT-150M-nli`; set `NLI_MODEL` to another folder under `models/`). Custom
+architectures load their bundled modeling code with `trust_remote_code`.
 Weights are read from `MODELS_DIR` (default `models/`, which is gitignored) and are
 never downloaded:
 
@@ -48,7 +49,7 @@ never downloaded:
 models/
   bge-m3/
   bge-reranker-v2-m3/
-  nli/deberta-base-long-nli/
+  UltraBERT-150M-nli/
 ```
 
 ```console

@@ -4,7 +4,7 @@ Core never executes Skills or requires a framework. Build a bundle and pass it
 to your runtime:
 
 ```python
-bundle = await manager.build_bundle(["summarize-ticket"])
+bundle = await manager.build_bundle(BuildBundleRequest(skills=("summarize-ticket",)))
 system_prompt = "\n".join(bundle.instructions)
 ```
 

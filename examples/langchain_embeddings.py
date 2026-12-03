@@ -4,19 +4,32 @@ import asyncio
 
 from _shared import sample_skill, show
 from langchain_core.embeddings import DeterministicFakeEmbedding
-from retrievalloom import Components
+from retrievalloom import Components, EngineSetup
 
-from skill_manager import RetrievalLoomDiscoveryProvider, SkillManager
-from skill_manager.integrations.langchain import LangChainEmbeddingModel
+from skill_manager import (
+    DiscoverSkillsRequest,
+    RegisterSkillRequest,
+    RetrievalLoomDiscoveryConfig,
+    RetrievalLoomDiscoveryProvider,
+    SkillManager,
+    SkillManagerSetup,
+)
+from skill_manager.integrations.langchain import LangChainEmbeddingConfig, LangChainEmbeddingModel
 
 
 async def main() -> None:
-    embedding = LangChainEmbeddingModel(DeterministicFakeEmbedding(size=32), dimensions=32)
-    discovery = RetrievalLoomDiscoveryProvider(components=Components(embedding=embedding))
+    embedding = LangChainEmbeddingModel(
+        LangChainEmbeddingConfig(embeddings=DeterministicFakeEmbedding(size=32), dimensions=32)
+    )
+    discovery = RetrievalLoomDiscoveryProvider(
+        RetrievalLoomDiscoveryConfig(setup=EngineSetup(components=Components(embedding=embedding)))
+    )
     try:
-        async with SkillManager(discovery=discovery) as manager:
-            await manager.register_skill(sample_skill())
-            matches = await manager.discover("summarize ticket", top_k=1)
+        async with SkillManager(SkillManagerSetup(discovery=discovery)) as manager:
+            await manager.register_skill(RegisterSkillRequest(skill=sample_skill()))
+            matches = await manager.discover(
+                DiscoverSkillsRequest(query="summarize ticket", top_k=1)
+            )
             show("LangChain embeddings", [s.metadata.name for s in matches])
     finally:
         await discovery.aclose()

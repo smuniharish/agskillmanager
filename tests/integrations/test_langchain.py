@@ -2,22 +2,31 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.runnables import RunnableLambda
-from retrievalloom import Components
+from pydantic import ValidationError
+from retrievalloom import Components, EngineSetup
 from xstructured import XStructuredError
 
 from skill_manager import (
+    DiscoverSkillsRequest,
+    RetrievalLoomDiscoveryConfig,
     RetrievalLoomDiscoveryProvider,
     Skill,
     SkillFeedback,
     SkillGenerationError,
     SkillGenerationRequest,
 )
-from skill_manager.integrations.langchain import LangChainEmbeddingModel, XStructuredSkillGenerator
+from skill_manager.integrations.langchain import (
+    LangChainEmbeddingConfig,
+    LangChainEmbeddingModel,
+    XStructuredSkillGenerator,
+    XStructuredSkillGeneratorConfig,
+)
 from tests.helpers import make_skill
 
 DRAFT_FIELDS = {"metadata", "instructions", "dependencies", "capabilities", "resources", "prompts"}
@@ -27,16 +36,30 @@ def draft_json(skill: Skill) -> str:
     return skill.model_dump_json(include=DRAFT_FIELDS)
 
 
+def generator_for(answer: str, **values: Any) -> XStructuredSkillGenerator:
+    runnable = RunnableLambda(lambda _: f"<xstructured>{answer}</xstructured>")
+    return XStructuredSkillGenerator(XStructuredSkillGeneratorConfig(runnable=runnable, **values))
+
+
 async def test_langchain_embedding_model_powers_semantic_discovery() -> None:
-    with pytest.raises(ValueError, match="dimensions"):
-        LangChainEmbeddingModel(DeterministicFakeEmbedding(size=8), dimensions=0)
-    model = LangChainEmbeddingModel(DeterministicFakeEmbedding(size=8), dimensions=8)
+    embeddings = DeterministicFakeEmbedding(size=8)
+    with pytest.raises(ValidationError, match="dimensions"):
+        LangChainEmbeddingConfig(embeddings=embeddings, dimensions=0)  # pyrefly: ignore[bad-argument-type]
+    named = LangChainEmbeddingModel(
+        LangChainEmbeddingConfig(
+            embeddings=embeddings, dimensions=8, model_identity="fake-8", version="2"
+        )
+    )
+    assert named.info.fingerprint.model_identity == "fake-8"
+    model = LangChainEmbeddingModel(LangChainEmbeddingConfig(embeddings=embeddings, dimensions=8))
     assert model.info.fingerprint.model_identity == "DeterministicFakeEmbedding"
-    provider = RetrievalLoomDiscoveryProvider(components=Components(embedding=model))
+    provider = RetrievalLoomDiscoveryProvider(
+        RetrievalLoomDiscoveryConfig(setup=EngineSetup(components=Components(embedding=model)))
+    )
     skills = [make_skill("alpha"), make_skill("beta")]
     try:
         await provider.index(skills)
-        matches = await provider.discover("zzqx", top_k=2)
+        matches = await provider.discover(DiscoverSkillsRequest(query="zzqx", top_k=2))
     finally:
         await provider.aclose()
     assert {skill.metadata.name for skill in matches} <= {"alpha", "beta"}
@@ -45,10 +68,9 @@ async def test_langchain_embedding_model_powers_semantic_discovery() -> None:
 
 async def test_generation_and_revision_inputs() -> None:
     skill = make_skill()
-    generator = XStructuredSkillGenerator(
-        RunnableLambda(lambda _: f"<xstructured>{draft_json(skill)}</xstructured>")
-    )
+    generator = generator_for(draft_json(skill))
     assert generator.name == "xstructured"
+    assert generator_for("", name="drafts").name == "drafts"
     generated = await generator.generate(SkillGenerationRequest(input="write a skill"))
     assert generated.model_dump(include=DRAFT_FIELDS) == skill.model_dump(include=DRAFT_FIELDS)
     assert generated.skill_id != skill.skill_id
@@ -75,15 +97,13 @@ async def test_model_authored_identity_and_invalid_skills_are_refused() -> None:
         skill.model_dump_json(),
         draft_json(skill).replace('"instructions":[', '"instructions":["   ",'),
     ):
-        generator = XStructuredSkillGenerator(
-            RunnableLambda(lambda _, answer=answer: f"<xstructured>{answer}</xstructured>")
-        )
+        generator = generator_for(answer)
         with pytest.raises(SkillGenerationError, match="could not extract"):
             await generator.generate(SkillGenerationRequest(input="x"))
 
 
 async def test_invalid_structured_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    generator = XStructuredSkillGenerator(RunnableLambda(lambda _: ""))
+    generator = generator_for("")
     monkeypatch.setattr(
         generator,
         "_structured",
@@ -94,3 +114,22 @@ async def test_invalid_structured_result(monkeypatch: pytest.MonkeyPatch) -> Non
     generator._structured.ainvoke.side_effect = XStructuredError("invalid")
     with pytest.raises(SkillGenerationError, match="could not extract"):
         await generator.generate(SkillGenerationRequest(input="x"))
+
+
+async def test_xstructured_options_are_forwarded_and_reserved_ones_refused() -> None:
+    prompts: list[object] = []
+    skill = make_skill()
+
+    def answer(prompt: object) -> str:
+        prompts.append(prompt)
+        return f"<xstructured>{draft_json(skill)}</xstructured>"
+
+    generator = XStructuredSkillGenerator(
+        XStructuredSkillGeneratorConfig(
+            runnable=RunnableLambda(answer), options={"inject_instructions": False}
+        )
+    )
+    await generator.generate(SkillGenerationRequest(input="write a skill"))
+    assert prompts == ["write a skill"]
+    with pytest.raises(ValidationError, match="schema"):
+        XStructuredSkillGeneratorConfig(runnable=RunnableLambda(answer), options={"schema": dict})

@@ -8,7 +8,9 @@ import re
 from abc import ABC, abstractmethod
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
+
+from pydantic import AfterValidator, BaseModel, ConfigDict
 
 from skill_manager.errors import SkillSourceError
 from skill_manager.models import Skill, is_skill_id
@@ -29,6 +31,24 @@ def validate_source_id(source_id: str) -> str:
     ):
         raise ValueError("source_id must be a non-empty safe identifier")
     return source_id
+
+
+SourceId = Annotated[str, AfterValidator(validate_source_id)]
+"""A non-empty, single-line source identifier of at most 128 characters."""
+
+
+class FilesystemSkillSourceConfig(BaseModel):
+    """The single input of `FilesystemSkillSource`.
+
+    Attributes:
+        root: Directory holding the Skill documents; created on first save.
+        source_id: Stable identifier for this source.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    root: Path
+    source_id: SourceId = "filesystem"
 
 
 class SkillSource(ABC):
@@ -74,13 +94,12 @@ class FilesystemSkillSource(SkillSource):
     rewritten in place.
 
     Args:
-        root: Directory holding the Skill documents; created on first save.
-        source_id: Stable identifier for this source.
+        config: The root directory and source identifier.
     """
 
-    def __init__(self, root: str | Path, *, source_id: str = "filesystem") -> None:
-        self._root = Path(root).expanduser().resolve()
-        self._source_id = validate_source_id(source_id)
+    def __init__(self, config: FilesystemSkillSourceConfig) -> None:
+        self._root = config.root.expanduser().resolve()
+        self._source_id = config.source_id
         self._paths: dict[str, Path] = {}
 
     @property
@@ -172,4 +191,10 @@ class FilesystemSkillSource(SkillSource):
             self._safe(path).unlink()
 
 
-__all__ = ["FilesystemSkillSource", "SkillSource", "validate_source_id"]
+__all__ = [
+    "FilesystemSkillSource",
+    "FilesystemSkillSourceConfig",
+    "SkillSource",
+    "SourceId",
+    "validate_source_id",
+]

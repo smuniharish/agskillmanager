@@ -1,10 +1,11 @@
 """PostgreSQL Skill source and registry.
 
-Install with ``pip install 'agskillmanager[postgres]'``. Both classes take a
-psycopg ``AsyncConnectionPool``; the caller opens it, and the class closes it in
-``aclose`` only when constructed with ``owns_pool=True``. Call `ensure_schema`
-once to create the table and indexes. On Windows, run psycopg's async API on a
-selector event loop: ``asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)``.
+Install with ``pip install 'agskillmanager[postgres]'``. Both classes take one
+config object holding a psycopg ``AsyncConnectionPool``; the caller opens it,
+and the class closes it in ``aclose`` only when configured with
+``owns_pool=True``. Call `ensure_schema` once to create the table and indexes.
+On Windows, run psycopg's async API on a selector event loop:
+``asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)``.
 """
 
 from __future__ import annotations
@@ -12,20 +13,24 @@ from __future__ import annotations
 import re
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
+
+from pydantic import AfterValidator, BaseModel, ConfigDict
 
 from skill_manager._optional import optional_import
 from skill_manager.errors import SkillConflictError, SkillNotFoundError, SkillSourceError
 from skill_manager.models import Skill, SkillLifecycleState
 from skill_manager.registry import SkillRegistry, check_write, latest
-from skill_manager.sources import SkillSource, validate_source_id
+from skill_manager.sources import SkillSource, SourceId
 from skill_manager.validation import dump_skill_yaml
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable, Mapping
+    from collections.abc import AsyncGenerator, Mapping
 
     from psycopg import AsyncConnection
     from psycopg_pool import AsyncConnectionPool
+
+    from skill_manager.requests import SkillLookup, SkillQuery
 
 _psycopg = optional_import("psycopg", "postgres")
 _sql = optional_import("psycopg.sql", "postgres")
@@ -34,10 +39,46 @@ _TABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 _ACTIVE = SkillLifecycleState.ACTIVE.value
 
 
-def _table(name: str) -> Any:
+def _check_table(name: str) -> str:
     if not _TABLE.fullmatch(name):
         raise ValueError("table must be a plain SQL identifier of at most 63 characters")
-    return _sql.Identifier(name)
+    return name
+
+
+_TableName = Annotated[str, AfterValidator(_check_table)]
+
+
+class _PoolConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+
+    pool: Any
+    owns_pool: bool = False
+
+
+class PostgresSkillSourceConfig(_PoolConfig):
+    """The single input of `PostgresSkillSource`.
+
+    Attributes:
+        pool: Open psycopg ``AsyncConnectionPool``.
+        source_id: Stable identifier for this source.
+        table: Plain SQL table name; created by `ensure_schema`.
+        owns_pool: Close ``pool`` in `aclose`.
+    """
+
+    source_id: SourceId = "postgres"
+    table: _TableName = "skill_manager_documents"
+
+
+class PostgresSkillRegistryConfig(_PoolConfig):
+    """The single input of `PostgresSkillRegistry`.
+
+    Attributes:
+        pool: Open psycopg ``AsyncConnectionPool``.
+        table: Plain SQL table name; created by `ensure_schema`.
+        owns_pool: Close ``pool`` in `aclose`.
+    """
+
+    table: _TableName = "skill_manager_skills"
 
 
 @asynccontextmanager
@@ -55,9 +96,9 @@ async def _borrow(
 
 
 class _PoolOwner:
-    def __init__(self, pool: AsyncConnectionPool[Any], *, owns_pool: bool) -> None:
-        self._pool = pool
-        self._owns_pool = owns_pool
+    def __init__(self, config: _PoolConfig) -> None:
+        self._pool: AsyncConnectionPool[Any] = config.pool
+        self._owns_pool = config.owns_pool
 
     async def aclose(self) -> None:
         """Close the pool when this object owns it."""
@@ -71,23 +112,13 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
     Several sources can share a table under different ``source_id`` values.
 
     Args:
-        pool: Open psycopg async connection pool.
-        source_id: Stable identifier for this source.
-        table: Table name; created by `ensure_schema`.
-        owns_pool: Close ``pool`` in `aclose`.
+        config: The pool, source identifier and table.
     """
 
-    def __init__(
-        self,
-        pool: AsyncConnectionPool[Any],
-        *,
-        source_id: str = "postgres",
-        table: str = "skill_manager_documents",
-        owns_pool: bool = False,
-    ) -> None:
-        super().__init__(pool, owns_pool=owns_pool)
-        self._source_id = validate_source_id(source_id)
-        self._table = _table(table)
+    def __init__(self, config: PostgresSkillSourceConfig) -> None:
+        super().__init__(config)
+        self._source_id = config.source_id
+        self._table = _sql.Identifier(config.table)
 
     @property
     def source_id(self) -> str:
@@ -151,22 +182,14 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
     `SkillConflictError`.
 
     Args:
-        pool: Open psycopg async connection pool.
-        table: Table name; created by `ensure_schema`.
-        owns_pool: Close ``pool`` in `aclose`.
+        config: The pool and table.
     """
 
-    def __init__(
-        self,
-        pool: AsyncConnectionPool[Any],
-        *,
-        table: str = "skill_manager_skills",
-        owns_pool: bool = False,
-    ) -> None:
-        super().__init__(pool, owns_pool=owns_pool)
-        self._table = _table(table)
+    def __init__(self, config: PostgresSkillRegistryConfig) -> None:
+        super().__init__(config)
+        self._table = _sql.Identifier(config.table)
         self._active_index = _sql.Identifier(
-            f"sm_active_{sha256(table.encode('ascii')).hexdigest()[:32]}"
+            f"sm_active_{sha256(config.table.encode('ascii')).hexdigest()[:32]}"
         )
 
     async def ensure_schema(self) -> None:
@@ -219,8 +242,9 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
             raise SkillNotFoundError(f"Skill {skill_id!r} was not found")
         return Skill.model_validate(rows[0][0])
 
-    async def by_name(self, name: str, version: str | None = None) -> Skill:
-        """Return the active Skill with ``name`` and optional exact ``version``."""
+    async def by_name(self, lookup: SkillLookup) -> Skill:
+        """Return the active Skill with a name and optional exact version."""
+        name, version = lookup.name, lookup.version
         rows = await self._fetch(
             "SELECT document FROM {table} WHERE name = %s AND state = %s"
             " AND (%s::text IS NULL OR version = %s)",
@@ -230,17 +254,18 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
             raise SkillNotFoundError(f"Skill {name!r} version {version!r} was not found")
         return latest(Skill.model_validate(row[0]) for row in rows)
 
-    async def all(
-        self, *, states: Iterable[SkillLifecycleState] | None = None
-    ) -> tuple[Skill, ...]:
-        """Return every Skill, optionally filtered by lifecycle state."""
-        if states is None:
-            rows = await self._fetch("SELECT document FROM {table} ORDER BY skill_id", ())
-        else:
-            rows = await self._fetch(
-                "SELECT document FROM {table} WHERE state = ANY(%s) ORDER BY skill_id",
-                ([state.value for state in states],),
-            )
+    async def all(self, query: SkillQuery | None = None) -> tuple[Skill, ...]:
+        """Return every Skill, filtered by lifecycle state and origin inside PostgreSQL."""
+        states = None if query is None or query.states is None else [s.value for s in query.states]
+        origins = (
+            None if query is None or query.origins is None else [o.value for o in query.origins]
+        )
+        rows = await self._fetch(
+            "SELECT document FROM {table} WHERE (%s::text[] IS NULL OR state = ANY(%s))"
+            " AND (%s::text[] IS NULL OR document->'provenance'->>'origin' = ANY(%s))"
+            " ORDER BY skill_id",
+            (states, states, origins, origins),
+        )
         return tuple(Skill.model_validate(row[0]) for row in rows)
 
     async def remove(self, skill_id: str) -> Skill:
@@ -315,4 +340,9 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
         return _borrow(self._pool, "PostgreSQL Skill registry operation failed")
 
 
-__all__ = ["PostgresSkillRegistry", "PostgresSkillSource"]
+__all__ = [
+    "PostgresSkillRegistry",
+    "PostgresSkillRegistryConfig",
+    "PostgresSkillSource",
+    "PostgresSkillSourceConfig",
+]

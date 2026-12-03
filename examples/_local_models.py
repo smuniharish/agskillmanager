@@ -5,7 +5,8 @@ directories under ``MODELS_DIR`` (default ``models/``):
 
 - ``bge-m3`` for dense embeddings,
 - ``bge-reranker-v2-m3`` for cross-encoder reranking,
-- ``nli/deberta-base-long-nli`` (or any entailment/neutral/contradiction classifier).
+- ``UltraBERT-150M-nli`` (or any entailment/neutral/contradiction classifier, set
+  ``NLI_MODEL`` to its folder name under ``MODELS_DIR``).
 
 Inference is blocking CPU work, so every call goes through the engine's
 offloader. Weights load once on ``initialize`` and are never downloaded.
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
 MODELS_DIR = Path(os.getenv("MODELS_DIR", Path(__file__).resolve().parents[1] / "models"))
 EMBEDDING_DIR = MODELS_DIR / "bge-m3"
 RERANKER_DIR = MODELS_DIR / "bge-reranker-v2-m3"
-NLI_DIR = MODELS_DIR / "nli" / os.getenv("NLI_MODEL", "deberta-base-long-nli")
+NLI_DIR = MODELS_DIR / os.getenv("NLI_MODEL", "UltraBERT-150M-nli")
 _LABELS = {
     "entailment": NLILabel.ENTAILMENT,
     "neutral": NLILabel.NEUTRAL,
@@ -170,8 +171,10 @@ class LocalNLI(_LocalModel, NLIABC):
     def _load(self) -> Any:
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(self._dir, local_files_only=True)
-        model = AutoModelForSequenceClassification.from_pretrained(self._dir, local_files_only=True)
+        # Custom architectures such as UltraBERT ship their modeling code in the local folder.
+        options = {"local_files_only": True, "trust_remote_code": True}
+        tokenizer = AutoTokenizer.from_pretrained(self._dir, **options)
+        model = AutoModelForSequenceClassification.from_pretrained(self._dir, **options)
         return tokenizer, model.eval()
 
     def _classify(self, premises: list[str], hypotheses: list[str]) -> list[dict[str, float]]:

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from pydantic import ValidationError
 
 from skill_manager.errors import SkillValidationError
 from skill_manager.models import Skill, SkillLifecycleState
+
+if TYPE_CHECKING:
+    from skill_manager.requests import SkillYamlDocument
 
 
 class SkillValidator(ABC):
@@ -63,14 +66,13 @@ def _load_mapping(content: str) -> dict[str, Any]:
     return value
 
 
-async def parse_skill_yaml(content: str, *, max_bytes: int = 1_000_000) -> Skill:
+async def parse_skill_yaml(document: SkillYamlDocument) -> Skill:
     """Parse one Skill YAML document without executing any of it.
 
     Parsing runs in a worker thread so large documents never block the event loop.
 
     Args:
-        content: The YAML text.
-        max_bytes: Largest accepted UTF-8 size.
+        document: The YAML text and its size limit.
 
     Returns:
         The schema-valid Skill; run a `SkillValidator` afterwards for policy checks.
@@ -79,9 +81,11 @@ async def parse_skill_yaml(content: str, *, max_bytes: int = 1_000_000) -> Skill
         SkillValidationError: If the document is too large, malformed, lacks an
             explicit ``skill_id``, or does not match the Skill schema.
     """
-    if len(content.encode()) > max_bytes:
-        raise SkillValidationError(f"Skill YAML exceeds the {max_bytes}-byte document limit")
-    value = await asyncio.to_thread(_load_mapping, content)
+    if len(document.content.encode()) > document.max_bytes:
+        raise SkillValidationError(
+            f"Skill YAML exceeds the {document.max_bytes}-byte document limit"
+        )
+    value = await asyncio.to_thread(_load_mapping, document.content)
     if "skill_id" not in value:
         raise SkillValidationError("skill_id is required in persisted Skill YAML")
     try:

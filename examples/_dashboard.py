@@ -4,15 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
 from _shared import SampleGenerator, chat_model
 
-from skill_manager import FilesystemSkillSource, Skill, SkillManager, SkillManagerConfig
+from skill_manager import (
+    ApproveSkillRequest,
+    FilesystemSkillSource,
+    FilesystemSkillSourceConfig,
+    GenerateSkillRequest,
+    RegisterSkillRequest,
+    RejectSkillRequest,
+    Skill,
+    SkillManager,
+    SkillManagerConfig,
+    SkillManagerSetup,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
+
+    from skill_manager import SkillGenerator
 
 
 class Dashboard:
@@ -21,8 +35,10 @@ class Dashboard:
         self._lock = Lock()
         self._closed = False
         self.manager = SkillManager(
-            sources=[FilesystemSkillSource(root)],
-            config=SkillManagerConfig(require_human_approval=True),
+            SkillManagerSetup(
+                sources=(FilesystemSkillSource(FilesystemSkillSourceConfig(root=Path(root))),),
+                config=SkillManagerConfig(require_human_approval=True),
+            )
         )
         atexit.register(self.close)
 
@@ -37,28 +53,42 @@ class Dashboard:
         return self._call(self.manager.list_skills())
 
     def register(self, skill: Skill) -> Skill:
-        return self._call(self.manager.register_skill(skill))
+        return self._call(self.manager.register_skill(RegisterSkillRequest(skill=skill)))
 
     def generate(self, prompt: str, *, model: bool = False, parent: str | None = None) -> Skill:
+        async def run(generator: SkillGenerator) -> Skill:
+            return await self.manager.generate_skill(
+                GenerateSkillRequest(generator=generator, input=prompt, parent_skill_id=parent)
+            )
+
         async def generate() -> Skill:
             if model:
-                from skill_manager.integrations.langchain import XStructuredSkillGenerator
+                from skill_manager.integrations.langchain import (
+                    XStructuredSkillGenerator,
+                    XStructuredSkillGeneratorConfig,
+                )
 
                 async with chat_model() as runnable:
-                    return await self.manager.generate_skill(
-                        XStructuredSkillGenerator(runnable), prompt, parent_skill_id=parent
+                    return await run(
+                        XStructuredSkillGenerator(
+                            XStructuredSkillGeneratorConfig(runnable=runnable)
+                        )
                     )
-            return await self.manager.generate_skill(
-                SampleGenerator(), prompt, parent_skill_id=parent
-            )
+            return await run(SampleGenerator())
 
         return self._call(generate())
 
     def approve(self, skill_id: str, reviewer: str) -> Skill:
-        return self._call(self.manager.approve_skill(skill_id, reviewer=reviewer))
+        return self._call(
+            self.manager.approve_skill(ApproveSkillRequest(skill_id=skill_id, reviewer=reviewer))
+        )
 
     def reject(self, skill_id: str, reviewer: str, feedback: str) -> Skill:
-        return self._call(self.manager.reject_skill(skill_id, reviewer=reviewer, feedback=feedback))
+        return self._call(
+            self.manager.reject_skill(
+                RejectSkillRequest(skill_id=skill_id, reviewer=reviewer, feedback=feedback)
+            )
+        )
 
     def close(self) -> None:
         with self._lock:

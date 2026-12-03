@@ -5,13 +5,13 @@ import asyncio
 from _shared import chat_model, sample_skill, show
 from deepagents import create_deep_agent
 
-from skill_manager import SkillManager
+from skill_manager import BuildBundleRequest, RegisterSkillRequest, SkillManager
 
 
 async def main() -> None:
     async with chat_model() as model, SkillManager() as manager:
-        await manager.register_skill(sample_skill())
-        bundle = await manager.build_bundle(["summarize-ticket"])
+        await manager.register_skill(RegisterSkillRequest(skill=sample_skill()))
+        bundle = await manager.build_bundle(BuildBundleRequest(skills=("summarize-ticket",)))
         agent = create_deep_agent(
             model=model, tools=[], system_prompt="\n".join(bundle.instructions)
         )

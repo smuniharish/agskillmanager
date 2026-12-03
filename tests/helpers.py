@@ -4,12 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from mcp_capability_router import (
-    Capability,
-    CapabilityFilter,
-    CapabilityType,
-    MCPRuntime,
-)
+from mcp_capability_router import Capability, CapabilityType, MCPRuntime, RetrieveRequest
 from retrievalloom.contracts.component import ComponentInfo, make_info
 from retrievalloom.contracts.models import EmbeddingModelABC
 
@@ -175,21 +170,14 @@ class StaticMCPRuntime(MCPRuntime):
         super().__init__()
         self.capabilities = list(capabilities)
         self.error = error
-        self.queries: list[str] = []
-        self.limits: list[int] = []
+        self.requests: list[RetrieveRequest] = []
 
-    async def retrieve(
-        self,
-        query: str,
-        *,
-        type: CapabilityType | None = None,
-        server_id: str | None = None,
-        limit: int = 20,
-        where: CapabilityFilter | None = None,
-        include_unhealthy: bool = False,
-    ) -> list[Capability]:
-        self.limits.append(limit)
-        self.queries.append(query)
+    @property
+    def queries(self) -> list[str]:
+        return [request.query for request in self.requests]
+
+    async def retrieve(self, request: RetrieveRequest) -> list[Capability]:
+        self.requests.append(request)
         if self.error is not None:
             raise self.error
         return self.capabilities
