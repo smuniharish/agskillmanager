@@ -21,6 +21,7 @@ from skill_manager import (
     SkillManager,
     SkillManagerConfig,
     SkillManagerSetup,
+    SkillQuery,
 )
 
 if TYPE_CHECKING:
@@ -50,7 +51,7 @@ class Dashboard:
             return self._runner.run(operation)
 
     def skills(self) -> tuple[Skill, ...]:
-        return self._call(self.manager.list_skills())
+        return self._call(self.manager.list_skills(SkillQuery()))
 
     def register(self, skill: Skill) -> Skill:
         return self._call(self.manager.register_skill(RegisterSkillRequest(skill=skill)))

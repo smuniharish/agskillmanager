@@ -23,6 +23,51 @@ request-object APIs of the new major releases of the first-party dependencies.
   `PostgresSkillRegistryConfig`, `OpenTelemetrySinkConfig`, `LangChainEmbeddingConfig`
   and `XStructuredSkillGeneratorConfig`.
 
+### Security and correctness hardening
+
+- Approvals are bound to the reviewed Skill: the feedback event must target the
+  `skill_id` and record its `skill_revision` and `content_digest` (SHA-256 of the
+  canonical document). Changed instructions, a bumped revision or a reused approval ID
+  no longer authorize anything; unverifiable agent Skills are held at
+  `PENDING_APPROVAL`. Caller metadata cannot set these reserved keys, and an
+  idempotency key replaying an already-handled event is refused.
+- Governance invariants are enforced on every `Skill`: approval and rejection evidence
+  are mutually exclusive, `REJECTED` requires `rejection_event_id`, approval evidence
+  requires `ACTIVE`.
+- Registry writes use compare-and-swap: `remove(skill)` and
+  `replace_lifecycle(LifecycleTransition(previous=..., current=...))` fail with
+  `SkillConflictError` if another writer changed the Skill, in memory and in
+  PostgreSQL (atomic SQL, `version_key` column for PEP 440-equal versions). A
+  `skill_id` keeps its name and version forever; revisions only move forward.
+- Every mutation compensates on failure (previous source document restored, new
+  documents deleted, lifecycle reverted by CAS). If compensation also fails, the new
+  `SkillRollbackError` (an `ExceptionGroup`) carries the original error first.
+- Cancellation: a started mutation runs to completion and then re-raises
+  `CancelledError`, so stores never stay half-written.
+- `aclose()` is idempotent, waits for in-flight operations, closes every owned resource
+  even when some fail (failures raised together) and leaves injected collaborators
+  open; later calls raise `SkillManagerClosedError`.
+- Models are deeply immutable (`FrozenDict` mappings); `Skill.replace(...)` revalidates.
+  Credential-like keys are rejected at any depth, including lists of lists, without
+  echoing values. URLs carrying credentials or token query parameters are rejected.
+- Strict YAML: duplicate keys are rejected at every level. `FilesystemSkillSource`
+  reports errors per document (oversize, invalid UTF-8, malformed YAML, duplicate
+  IDs, symlinks), bounds document size and count, and writes atomically.
+- One owner per `skill_id`: a Skill claimed by two sources is reported as a source
+  error instead of being owned nondeterministically.
+- Dependency resolution is iterative (no recursion limit), deterministic and bounded by
+  `ResolveDependenciesRequest.max_steps` / `SkillManagerConfig.dependency_max_steps`;
+  roots must be `ACTIVE` and unique; an empty version specifier is invalid (use `*`).
+- Discovery output from any provider is validated at the manager (active catalog
+  Skills only, deduplicated, at most `top_k`); provider initialization is serialized.
+- Capability resolution is bounded by `SkillManagerConfig.capability_concurrency` and
+  keeps the router's ranking (first ranked match wins).
+- Skill IDs are real ULIDs (`sk_` + 48-bit time + 80-bit randomness).
+- `source_errors` and `observability_errors` never contain backend exception text.
+- `optional_import` distinguishes a missing extra from a broken installation.
+- LangChain embeddings are checked for count, dimensions and finite values.
+- Pending Skills are persisted to their source, so the review queue survives restarts.
+
 ### More downstream customization
 
 - RetrievalLoom: pass a full `EngineSetup` (config, components, resources, engine ID),
@@ -49,8 +94,14 @@ request-object APIs of the new major releases of the first-party dependencies.
 - Raised to the latest releases: agxai 2.0.1, feedback-manager 0.3.1,
   mcp-capability-router 3.0.0, refresh-engine 2.0.0, retrievalloom 1.0.0,
   pydantic 2.14.4, packaging 26.4, pyyaml 6.0.4; `langchain` extra: langchain-core
-  1.8.5, xstructured 1.0.1; `otel` extra: OpenTelemetry 1.45.3; every dependency
+  1.9.0, xstructured 1.0.1; `otel` extra: OpenTelemetry 1.45.3; every dependency
   group and the `uv_build` backend.
+- Dropped the DeepAgents example and the `tenacity` override: google-genai (pulled in
+  only by DeepAgents) requires `tenacity<9.2.0`, while refresh-engine 2.0.0 requires
+  `tenacity>=9.2.1`, so the combination is unsupported. The lock now resolves without
+  overrides.
+- Added a multi-stage, non-root `Containerfile` (Podman/Docker) and a manual
+  live-integration workflow.
 
 ### Breaking changes
 
@@ -59,6 +110,18 @@ request-object APIs of the new major releases of the first-party dependencies.
 - `DiscoveryProvider.discover(request)`, `SkillRegistry.by_name(lookup)` and
   `SkillRegistry.all(query)` take request objects; update custom implementations.
 - `skill_manager._xai.record_decision` takes agxai `EvidenceInput` and `DecisionInput`.
+- `SkillSource.load()` returns `SkillSourceSnapshot(documents, errors)`;
+  `SkillSource.delete(SkillRef)`; `SkillRegistry.get(SkillRef)`, CAS
+  `SkillRegistry.remove(skill)` and `replace_lifecycle(LifecycleTransition)`;
+  `DiscoveryProvider.index(IndexSkillsRequest)`.
+- Removed `list_pending_skills` (use `list_skills(SkillQuery(states=...))`),
+  `DefaultSkillValidator` and `is_skill_id`. `list_skills` and `refresh` require their
+  request. `setup` and `config` are read-only; `observability_errors` holds strings.
+- PostgreSQL tables created by 2.x gain a `version_key` column (PEP 440-normalized
+  version) on first use; existing rows are backfilled in the same transaction, and
+  the one-active-Skill-per-version index uses it. Two 2.x rows that were active with
+  PEP 440-equal versions (for example `1.0` and `1.0.0`) make the migration fail;
+  deactivate one first.
 
 | 2.x | 3.0 |
 |---|---|
@@ -69,9 +132,12 @@ request-object APIs of the new major releases of the first-party dependencies.
 | `manager.generate_skill(generator, input)` | `manager.generate_skill(GenerateSkillRequest(generator=generator, input=input))` |
 | `manager.approve_skill(skill_id, reviewer="r")` | `manager.approve_skill(ApproveSkillRequest(skill_id=skill_id, reviewer="r"))` |
 | `manager.reject_skill(skill_id, feedback="f")` | `manager.reject_skill(RejectSkillRequest(skill_id=skill_id, feedback="f"))` |
+| `manager.list_pending_skills()` | `manager.list_skills(SkillQuery(states=frozenset({SkillLifecycleState.PENDING_APPROVAL})))` |
+| `manager.remove_skill(skill_id)` | `manager.remove_skill(RemoveSkillRequest(skill_id=skill_id))` |
+| `registry.get(skill_id)` / `source.delete(skill_id)` | `registry.get(SkillRef(skill_id=skill_id))` / `source.delete(SkillRef(skill_id=skill_id))` |
 | `manager.list_skills(states=[...], origins=[...])` | `manager.list_skills(SkillQuery(states=frozenset(...), origins=frozenset(...)))` |
 | `manager.build_bundle([skill])` | `manager.build_bundle(BuildBundleRequest(skills=(skill,)))` |
-| `manager.refresh(metadata={...})` | `manager.refresh(RefreshRequest(metadata={...}))` |
+| `manager.refresh()` / `manager.refresh(metadata={...})` | `manager.refresh(RefreshRequest(metadata={...}))` |
 | `manager.schedule_refresh(60, run_immediately=True)` | `manager.schedule_refresh(ScheduleRefreshRequest(interval=60, run_immediately=True))` |
 | `FilesystemSkillSource("skills")` | `FilesystemSkillSource(FilesystemSkillSourceConfig(root=Path("skills")))` |
 | `RetrievalLoomDiscoveryProvider(components=Components(embedding=m))` | `RetrievalLoomDiscoveryProvider(RetrievalLoomDiscoveryConfig(setup=EngineSetup(components=Components(embedding=m))))` |

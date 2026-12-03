@@ -12,7 +12,6 @@ system_prompt = "\n".join(bundle.instructions)
   framework's instruction boundary; adapt capability data to its tool API.
 - **LangGraph:** capture the bundle in an async node and call the model there.
 - **LangChain:** pass `system_prompt=` and caller-owned tools to `create_agent`.
-- **deepagents:** pass the same prompt to `create_deep_agent`.
 
 Framework examples live in the `examples` dependency group. Install
 `agskillmanager[langchain]` only for `XStructuredSkillGenerator` or `LangChainEmbeddingModel`.

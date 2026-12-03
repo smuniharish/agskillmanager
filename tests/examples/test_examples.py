@@ -14,18 +14,29 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from tests.helpers import make_skill
-from tests.integrations.test_langchain import DRAFT_FIELDS
+from skill_manager import Skill, SkillMetadata
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+DRAFT_FIELDS = {"metadata", "instructions", "dependencies", "capabilities", "resources", "prompts"}
 pytestmark = pytest.mark.examples
 OFFLINE = {
     "quickstart.py": ['"privacy"', '"summarize-ticket"'],
-    "filesystem_source.py": ["Reloaded catalog", "summarize-ticket"],
-    "approval_workflow.py": ['"revision": 2', '"state": "ACTIVE"'],
+    "filesystem_source.py": [
+        "Reloaded catalog",
+        '"privacy",\n  "summarize-ticket"',
+        "Persisted review queue ---\n1\n",
+        'After removal ---\n[\n  "summarize-ticket",\n  "summarize-ticket"\n]',
+        "Source errors ---\n{}",
+    ],
+    "approval_workflow.py": [
+        "Review queue",
+        '"revision": 2',
+        '"state": "ACTIVE"',
+        '"content_digest"',
+    ],
     "semantic_discovery.py": ['"explain-invoice"'],
     "langchain_embeddings.py": ["LangChain embeddings", "summarize-ticket"],
     "custom_framework.py": ["Plain Python agent context", "Remove personal information"],
@@ -42,7 +53,6 @@ LLM = {
     "llm_skill_generation.py": "Generated review candidate",
     "langgraph_agent.py": "LangGraph answer",
     "create_agent.py": "LangChain agent answer",
-    "deepagents_agent.py": "Deep agent answer",
 }
 SERVICES = {
     "postgres_catalog.py": ("SKILL_MANAGER_POSTGRES_DSN", "PostgreSQL catalog"),
@@ -82,8 +92,14 @@ def test_llm_examples_with_scripted_model(
 ) -> None:
     monkeypatch.syspath_prepend(str(EXAMPLES))
     shared = importlib.import_module("_shared")
+    draft = Skill(
+        metadata=SkillMetadata(
+            name="summarize-ticket", version="1.0.0", description="Summarize a ticket."
+        ),
+        instructions=("Use only the supplied facts.",),
+    )
     answer = (
-        f"<xstructured>{make_skill().model_dump_json(include=DRAFT_FIELDS)}</xstructured>"
+        f"<xstructured>{draft.model_dump_json(include=DRAFT_FIELDS)}</xstructured>"
         if name == "llm_skill_generation.py"
         else "Ticket #42 needs a password reset."
     )

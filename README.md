@@ -85,10 +85,36 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Every operation takes one validated request object. Pass a
-`SkillManagerSetup(sources=(FilesystemSkillSource(...),))` for YAML persistence, or inject a PostgreSQL registry
-for a shared catalog. Enable `require_human_approval=True` when generating untrusted
-instructions. Restart-safe review needs durable registry and feedback storage.
+Every operation takes exactly one validated request object, for example
+`list_skills(SkillQuery())` or `refresh(RefreshRequest())`. Pass a
+`SkillManagerSetup(sources=(FilesystemSkillSource(FilesystemSkillSourceConfig(...)),))`
+for YAML persistence, or inject a PostgreSQL registry for a shared catalog. Enable
+`require_human_approval=True` when generating untrusted instructions: pending Skills
+are persisted to the source, and approvals are bound to the Skill's ID, revision
+and content digest. The default feedback store is in memory, so agent approvals
+cannot be verified after a restart and those Skills return to review; inject a
+persistent feedback store for restart-safe approvals. Upgrading from 2.x? Read
+[Migrating to 3.0](https://agskillmanager.readthedocs.io/en/latest/getting-started/migration/).
+
+## Hardened by default
+
+- Strict YAML (duplicate keys rejected), bounded documents, and filesystem sources
+  that reject symlinks and write atomically.
+- Credential-like keys rejected at any depth; deeply immutable models.
+- Failed writes are compensated; an uncompensated failure raises
+  `SkillRollbackError`. Cancelled mutations finish before `CancelledError` is
+  re-raised, and a closed manager raises `SkillManagerClosedError`.
+- Bounded dependency resolution (`dependency_max_steps`) and capability resolution
+  concurrency (`capability_concurrency`).
+
+## Container
+
+```console
+podman build -t agskillmanager:3.0.0 -f Containerfile .
+podman run --rm agskillmanager:3.0.0
+```
+
+The multi-stage image runs as a non-root user and verifies the installation by default.
 
 ## Customize without losing downstream options
 
@@ -108,7 +134,7 @@ Caller-created collaborators remain caller-owned. See the full
 
 - [Documentation](https://agskillmanager.readthedocs.io/en/latest/)
 - [Runnable examples](https://github.com/smuniharish/agskillmanager/tree/master/examples):
-  plain Python, LangGraph, LangChain, deepagents, approval, PostgreSQL, MCP and OTel.
+  plain Python, LangGraph, LangChain, approval, PostgreSQL, MCP and OTel.
 - [API reference](https://agskillmanager.readthedocs.io/en/latest/api/manager/)
 - [Agent Skills](https://github.com/smuniharish/agskillmanager/tree/master/agskillmanager-skills)
 - [Contributing](https://github.com/smuniharish/agskillmanager/blob/master/CONTRIBUTING.md)

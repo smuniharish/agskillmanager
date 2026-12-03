@@ -1,0 +1,41 @@
+name: Live integrations
+
+# Runs the `live` test marker against real services. Manual only: it needs repository
+# secrets (OPENAI_API_KEY, optional OPENAI_BASE_URL and OPENAI_MODEL). Tests whose
+# service is not configured are skipped, never faked.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    name: Live LLM, PostgreSQL, OpenTelemetry
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: skill_manager
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+      OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+      SKILL_MANAGER_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/skill_manager
+      SKILL_MANAGER_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/skill_manager
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: uv sync --locked --all-extras --all-groups --no-group models
+      - run: uv run --no-sync pytest -m live -rs --no-cov

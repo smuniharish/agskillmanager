@@ -2,7 +2,7 @@
 
 ```mermaid
 flowchart TD
-    source["SkillSource (YAML)"] --> validate["Parser and SkillValidator"]
+    source["SkillSource (YAML snapshot)"] --> validate["Strict parser and SkillValidator"]
     generator["SkillGenerator"] -->|candidate revision| approval["Human approval (feedback-manager)"]
     approval -->|approved| registry
     validate --> registry["SkillRegistry"]
@@ -19,13 +19,24 @@ feedback-manager records reviews; refresh-engine updates external resources;
 agxai and OTel receive decisions and events.
 
 Core imports no optional framework. Optional implementations live in explicit
-modules. Models are frozen, extra-forbid Pydantic data. I/O and extension methods
-are async; filesystem/YAML work runs in threads where needed.
+modules. Models are deeply immutable, extra-forbid Pydantic data. Every public
+operation and extension method takes one typed request object. I/O and extension
+methods are async; filesystem/YAML work runs in threads where needed.
 
-Writes to the same Skill are serialized, in-process caches and error histories
-are bounded, and a failing source does not stop the others. PostgreSQL storage
-additionally guarantees a single active revision per Skill across processes.
+Mutations are serialized by one mutation lock and run to completion even when the
+caller is cancelled. Writes across source, registry and feedback-manager use
+compensation rather than one transaction; a failed compensation raises
+`SkillRollbackError`. In-process caches and error histories are bounded, and a
+failing source does not stop the others. Discovery results are re-validated by the
+manager; capability requirements resolve concurrently (bounded by
+`capability_concurrency`) and keep the router's ranking.
 
-Application-created collaborators are application-owned. Separate services use
-compensation rather than one transaction. Restart-safe review needs durable
-registry and feedback storage.
+Registries use compare-and-swap, and PostgreSQL storage additionally guarantees a
+single active revision per name/version across processes. Sources are written
+first, so concurrent cross-process writes of the same Skill can make a source
+diverge until the next refresh.
+
+Application-created collaborators are application-owned; the manager closes only
+the defaults it creates. Pending Skills are persisted to sources; restart-safe
+approval needs a persistent feedback store. See
+[Sources and storage](../guide/storage.md) and [Governance](../guide/governance.md).

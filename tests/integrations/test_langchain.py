@@ -6,7 +6,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.embeddings import DeterministicFakeEmbedding
+from langchain_core.embeddings import DeterministicFakeEmbedding, Embeddings
 from langchain_core.runnables import RunnableLambda
 from pydantic import ValidationError
 from retrievalloom import Components, EngineSetup
@@ -14,12 +14,15 @@ from xstructured import XStructuredError
 
 from skill_manager import (
     DiscoverSkillsRequest,
+    OptionalDependencyError,
     RetrievalLoomDiscoveryConfig,
     RetrievalLoomDiscoveryProvider,
     Skill,
+    SkillDiscoveryError,
     SkillFeedback,
     SkillGenerationError,
     SkillGenerationRequest,
+    _optional,
 )
 from skill_manager.integrations.langchain import (
     LangChainEmbeddingConfig,
@@ -27,6 +30,7 @@ from skill_manager.integrations.langchain import (
     XStructuredSkillGenerator,
     XStructuredSkillGeneratorConfig,
 )
+from skill_manager.requests import IndexSkillsRequest
 from tests.helpers import make_skill
 
 DRAFT_FIELDS = {"metadata", "instructions", "dependencies", "capabilities", "resources", "prompts"}
@@ -56,9 +60,9 @@ async def test_langchain_embedding_model_powers_semantic_discovery() -> None:
     provider = RetrievalLoomDiscoveryProvider(
         RetrievalLoomDiscoveryConfig(setup=EngineSetup(components=Components(embedding=model)))
     )
-    skills = [make_skill("alpha"), make_skill("beta")]
+    skills = (make_skill("alpha"), make_skill("beta"))
     try:
-        await provider.index(skills)
+        await provider.index(IndexSkillsRequest(skills=skills))
         matches = await provider.discover(DiscoverSkillsRequest(query="zzqx", top_k=2))
     finally:
         await provider.aclose()
@@ -133,3 +137,95 @@ async def test_xstructured_options_are_forwarded_and_reserved_ones_refused() -> 
     assert prompts == ["write a skill"]
     with pytest.raises(ValidationError, match="schema"):
         XStructuredSkillGeneratorConfig(runnable=RunnableLambda(answer), options={"schema": dict})
+
+
+class ScriptedEmbeddings(Embeddings):
+    """Return fixed answers so the adapter's checks can be exercised."""
+
+    def __init__(self, documents: Any = None, query: Any = None) -> None:
+        self.documents = documents
+        self.query = query
+        self.calls = 0
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.calls += 1
+        return self.documents
+
+    def embed_query(self, text: str) -> list[float]:
+        return self.query
+
+
+def adapter(embeddings: Embeddings, dimensions: int = 2) -> LangChainEmbeddingModel:
+    return LangChainEmbeddingModel(
+        LangChainEmbeddingConfig(embeddings=embeddings, dimensions=dimensions)
+    )
+
+
+def test_configs_require_langchain_objects() -> None:
+    with pytest.raises(ValidationError, match="must be a LangChain Embeddings"):
+        LangChainEmbeddingConfig(embeddings=object(), dimensions=2)
+    with pytest.raises(ValidationError, match="runnable must be a LangChain Runnable"):
+        XStructuredSkillGeneratorConfig(runnable=lambda _: "")
+    with pytest.raises(ValidationError, match="repair must be a LangChain Runnable"):
+        XStructuredSkillGeneratorConfig(runnable=RunnableLambda(str), repair="fix")
+    config = XStructuredSkillGeneratorConfig(
+        runnable=RunnableLambda(str), repair=RunnableLambda(str)
+    )
+    assert XStructuredSkillGenerator(config).name == "xstructured"
+    with pytest.raises(TypeError):
+        config.options["schema"] = dict  # pyrefly: ignore[unsupported-operation]
+
+
+async def test_embedding_answers_are_validated() -> None:
+    empty = ScriptedEmbeddings()
+    assert await adapter(empty).embed_documents([]) == []
+    assert empty.calls == 0
+    good = adapter(ScriptedEmbeddings(documents=[[1, 2.5]], query=(0, 1)))
+    assert await good.embed_documents(["a"]) == [[1.0, 2.5]]
+    assert await good.embed_query("a") == [0.0, 1.0]
+    assert good.dimensions == 2
+    for documents in ([[1.0, 2.0]] * 2, ((1.0, 2.0),), None):
+        with pytest.raises(SkillDiscoveryError, match="one vector per text"):
+            await adapter(ScriptedEmbeddings(documents=documents)).embed_documents(["a"])
+    cases = [
+        ([1.0], "dimensions"),
+        ("ab", "dimensions"),
+        ([1.0, float("nan")], "non-finite"),
+        ([float("inf"), 1.0], "non-finite"),
+        ([True, 1.0], "non-numeric"),
+        ([1.0, "2"], "non-numeric"),
+    ]
+    for query, message in cases:
+        with pytest.raises(SkillDiscoveryError, match=message):
+            await adapter(ScriptedEmbeddings(query=query)).embed_query("a")
+
+
+def test_optional_import_explains_what_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _optional.optional_import("json", "none").dumps([]) == "[]"
+
+    def missing(name: str) -> None:
+        raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+
+    monkeypatch.setattr(_optional, "import_module", lambda module: missing(module))
+    with pytest.raises(OptionalDependencyError, match=r"requires the 'otel' extra"):
+        _optional.optional_import("opentelemetry.trace", "otel")
+    monkeypatch.setattr(_optional, "import_module", lambda module: missing("opentelemetry"))
+    with pytest.raises(OptionalDependencyError, match=r"requires the 'otel' extra"):
+        _optional.optional_import("opentelemetry.trace", "otel")
+    monkeypatch.setattr(_optional, "import_module", lambda module: missing("wrapt"))
+    with pytest.raises(OptionalDependencyError, match=r"its dependency 'wrapt' is missing"):
+        _optional.optional_import("opentelemetry.trace", "otel")
+
+    def unnamed(module: str) -> None:
+        raise ModuleNotFoundError("unknown")
+
+    monkeypatch.setattr(_optional, "import_module", unnamed)
+    with pytest.raises(OptionalDependencyError, match="its dependency '' is missing"):
+        _optional.optional_import("opentelemetry.trace", "otel")
+
+    def broken(module: str) -> None:
+        raise ImportError("circular import")
+
+    monkeypatch.setattr(_optional, "import_module", broken)
+    with pytest.raises(ImportError, match="circular import"):
+        _optional.optional_import("opentelemetry.trace", "otel")

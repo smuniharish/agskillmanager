@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.cache
+.ruff_cache
+.pytest_cache
+.pytest_tmp*
+.coverage
+.env
+.env.*
+!.env.example
+**/__pycache__
+**/*.pyc
+site
+dist
+models

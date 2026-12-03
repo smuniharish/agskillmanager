@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import asyncio
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -36,10 +37,8 @@ from skill_manager import (
     SkillManagerSetup,
     skill_document,
 )
+from skill_manager.requests import IndexSkillsRequest
 from tests.helpers import KeywordEmbeddingModel, make_skill
-
-if TYPE_CHECKING:
-    from collections.abc import Sequence
 
 TICKET = make_skill(
     "summarize-ticket",
@@ -57,6 +56,10 @@ CATALOG = (TICKET, INVOICE, DEPLOY, PENDING)
 
 def ask(query: str, top_k: int = 5, **filters: str) -> DiscoverSkillsRequest:
     return DiscoverSkillsRequest(query=query, top_k=top_k, filters=SkillDiscoveryFilters(**filters))
+
+
+def catalog(*skills: Skill) -> IndexSkillsRequest:
+    return IndexSkillsRequest(skills=skills)
 
 
 def provider_with(**values: Any) -> RetrievalLoomDiscoveryProvider:
@@ -95,7 +98,7 @@ async def test_hybrid_discovery_ranks_filters_and_tolerates_typos() -> None:
     provider = RetrievalLoomDiscoveryProvider()
     assert provider.scope == DEFAULT_SCOPE
     assert provider.config == RetrievalLoomDiscoveryConfig()
-    await provider.index(CATALOG)
+    await provider.index(catalog(*CATALOG))
     assert await provider.discover(ask("explain invoice", top_k=1)) == [INVOICE]
     assert await provider.discover(ask("suport tickt")) == [TICKET]
     assert PENDING not in await provider.discover(ask("draft ticket", top_k=10))
@@ -110,7 +113,7 @@ async def test_hybrid_discovery_ranks_filters_and_tolerates_typos() -> None:
 
 async def test_empty_query_lists_active_filtered_skills() -> None:
     provider = RetrievalLoomDiscoveryProvider()
-    await provider.index(CATALOG)
+    await provider.index(catalog(*CATALOG))
     expected = sorted((TICKET, INVOICE, DEPLOY), key=lambda skill: skill.skill_id)
     assert await provider.discover(ask("  ", top_k=10)) == expected
     assert await provider.discover(ask("", top_k=1)) == expected[:1]
@@ -143,14 +146,14 @@ class CountingEngine(RetrievalEngine):
 async def test_reindex_ingests_only_changes_and_deletes_removed_skills() -> None:
     engine = CountingEngine()
     provider = provider_with(engine=engine)
-    await provider.index(CATALOG)
+    await provider.index(catalog(*CATALOG))
     assert engine.ingested == [[TICKET.skill_id, INVOICE.skill_id, DEPLOY.skill_id]]
-    await provider.index(CATALOG)
+    await provider.index(catalog(*CATALOG))
     assert len(engine.ingested) == 1
     renamed = TICKET.model_copy(
         update={"metadata": TICKET.metadata.model_copy(update={"description": "Triage alerts."})}
     )
-    await provider.index((renamed, DEPLOY))
+    await provider.index(catalog(renamed, DEPLOY))
     assert engine.ingested[-1] == [renamed.skill_id]
     assert engine.deleted == [[INVOICE.skill_id]]
     assert await provider.discover(ask("invoice")) == []
@@ -173,7 +176,7 @@ async def test_config_is_forwarded_to_every_engine_request() -> None:
         ingest_batch_size=2,
         candidate_pool_size=3,
     )
-    await provider.index(CATALOG)
+    await provider.index(catalog(*CATALOG))
     assert [len(batch) for batch in engine.ingested] == [2, 1]
     assert {(item.scope, item.principal) for item in engine.ingestions} == {(scope, "agent-1")}
     assert await provider.discover(ask("invoice", top_k=1)) == [INVOICE]
@@ -192,7 +195,7 @@ async def test_results_are_checked_against_the_indexed_catalog() -> None:
     engine = RetrievalEngine(EngineSetup())
     scope = Scope(tenant_id="shared", collection="skills")
     provider = provider_with(engine=engine, scope=scope)
-    await provider.index((TICKET,))
+    await provider.index(catalog(TICKET))
     stale = DocumentInput(
         id=TICKET.skill_id,
         source=SourceDescriptor(uri="skill://stale"),
@@ -214,7 +217,7 @@ async def test_semantic_search_uses_the_configured_embedding_model() -> None:
     provider = provider_with(
         setup=EngineSetup(components=Components(embedding=KeywordEmbeddingModel()))
     )
-    await provider.index(CATALOG)
+    await provider.index(catalog(*CATALOG))
     assert (await provider.discover(ask("invoice invoice", top_k=1))) == [INVOICE]
     await provider.aclose()
     assert provider.engine.state.value == "closed"
@@ -257,7 +260,7 @@ class FailingEngine(RetrievalEngine):
 async def test_index_failures_raise_discovery_errors(fail: str, message: str) -> None:
     provider = provider_with(engine=FailingEngine(fail))
     with pytest.raises(SkillDiscoveryError, match=message):
-        await provider.index(CATALOG)
+        await provider.index(catalog(*CATALOG))
 
 
 async def test_initialize_failure_also_surfaces_from_discover() -> None:
@@ -268,7 +271,7 @@ async def test_initialize_failure_also_surfaces_from_discover() -> None:
 
 async def test_retrieval_failure_raises_discovery_error() -> None:
     provider = provider_with(engine=FailingEngine("retrieve"))
-    await provider.index(CATALOG)
+    await provider.index(catalog(*CATALOG))
     with pytest.raises(SkillDiscoveryError, match="retrieval failed"):
         await provider.discover(ask("ticket"))
 
@@ -284,11 +287,62 @@ async def test_manager_closes_only_its_own_provider() -> None:
 
 async def test_discovery_provider_default_aclose_is_a_no_op() -> None:
     class Static(DiscoveryProvider):
-        async def index(self, skills: Sequence[Skill]) -> None:
-            del skills
+        async def index(self, request: IndexSkillsRequest) -> None:
+            del request
 
         async def discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
             del request
             return []
 
     await Static().aclose()
+
+
+class GatedEngine(RetrievalEngine):
+    def __init__(self) -> None:
+        super().__init__(EngineSetup())
+        self.initializations = 0
+        self.started = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def initialize(self) -> None:
+        self.initializations += 1
+        self.started.set()
+        await self.gate.wait()
+        await super().initialize()
+
+
+async def test_concurrent_first_use_initializes_the_engine_once() -> None:
+    engine = GatedEngine()
+    provider = provider_with(engine=engine)
+    first = asyncio.create_task(provider.index(catalog(*CATALOG)))
+    await engine.started.wait()
+    second = asyncio.create_task(provider.discover(ask("ticket")))
+    await asyncio.sleep(0)
+    engine.gate.set()
+    await asyncio.gather(first, second)
+    assert engine.initializations == 1
+    assert await provider.discover(ask("ticket")) == [TICKET]
+    await provider.aclose()
+    await engine.close()
+
+
+async def test_operations_after_aclose_are_rejected() -> None:
+    engine = GatedEngine()
+    provider = provider_with(engine=engine)
+    initializing = asyncio.create_task(provider.discover(ask("ticket")))
+    await engine.started.wait()
+    closing = asyncio.create_task(provider.aclose())
+    await asyncio.sleep(0)
+    waiting = asyncio.create_task(provider.discover(ask("ticket")))
+    await asyncio.sleep(0)
+    engine.gate.set()
+    assert await initializing == []
+    await closing
+    with pytest.raises(SkillDiscoveryError, match="closed"):
+        await waiting
+    with pytest.raises(SkillDiscoveryError, match="closed"):
+        await provider.index(catalog(*CATALOG))
+    with pytest.raises(SkillDiscoveryError, match="closed"):
+        await provider.discover(ask(""))
+    await provider.aclose()
+    await engine.close()

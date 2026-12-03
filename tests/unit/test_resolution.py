@@ -1,12 +1,12 @@
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
 
 from skill_manager import (
     ResolveDependenciesRequest,
-    Skill,
     SkillConflictError,
     SkillDependency,
     SkillDependencyCycleError,
@@ -17,124 +17,99 @@ from skill_manager import (
 from tests.helpers import make_skill
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from skill_manager import Skill
 
 
-def resolve(roots: Sequence[Skill], catalog: Sequence[Skill]) -> tuple[Skill, ...]:
-    return resolve_dependencies(
-        ResolveDependenciesRequest(roots=tuple(roots), catalog=tuple(catalog))
-    )
+def dep(name: str, version: str = "*") -> SkillDependency:
+    return SkillDependency(name=name, version=version)
 
 
-def names(skills: tuple) -> list[str]:
-    return [f"{skill.metadata.name}@{skill.metadata.version}" for skill in skills]
-
-
-def test_transitive_dependencies_are_ordered_dependency_first() -> None:
-    base = make_skill("base")
-    middle = make_skill("middle", dependencies=[SkillDependency(name="base")])
-    root = make_skill("root", dependencies=[SkillDependency(name="middle")])
-    assert names(resolve([root], [base, middle, root])) == [
-        "base@1.0.0",
-        "middle@1.0.0",
-        "root@1.0.0",
+def resolve(roots: tuple[Skill, ...], catalog: tuple[Skill, ...], **values: int) -> list[str]:
+    request = ResolveDependenciesRequest(roots=roots, catalog=catalog, **values)
+    return [
+        f"{skill.metadata.name}@{skill.metadata.version}" for skill in resolve_dependencies(request)
     ]
 
 
-def test_highest_matching_active_version_is_selected() -> None:
-    catalog = [
-        make_skill("base", "1.2.0"),
-        make_skill("base", "1.10.0"),
-        make_skill("base", "2.0.0"),
-        make_skill("base", "1.11.0", state=SkillLifecycleState.PENDING_APPROVAL),
-    ]
-    root = make_skill("root", dependencies=[SkillDependency(name="base", version="<2")])
-    assert names(resolve([root], catalog))[0] == "base@1.10.0"
+def test_resolves_highest_matching_versions_dependency_first() -> None:
+    base1 = make_skill("base", "1.0")
+    base2 = make_skill("base", "2.0")
+    util = make_skill("util", "1.0", dependencies=(dep("base", "<2"),))
+    root = make_skill("root", dependencies=(dep("util"), dep("base")))
+    catalog = (base2, util, base1, make_skill("base", "3.0", state=SkillLifecycleState.REJECTED))
+    assert resolve((root,), catalog) == ["base@1.0", "util@1.0", "root@1.0.0"]
+    assert resolve((root,), tuple(reversed(catalog))) == resolve((root,), catalog)
 
 
-def test_shared_dependency_is_selected_once() -> None:
-    base = make_skill("base")
-    left = make_skill("left", dependencies=[SkillDependency(name="base")])
-    right = make_skill("right", dependencies=[SkillDependency(name="base")])
-    root = make_skill(
-        "root", dependencies=[SkillDependency(name="left"), SkillDependency(name="right")]
-    )
-    resolved = resolve([root], [base, left, right, root])
-    assert names(resolved).count("base@1.0.0") == 1
+def test_backtracks_out_of_a_cycle() -> None:
+    root = make_skill("root", dependencies=(dep("child"),))
+    cyclic = make_skill("child", "2.0", dependencies=(dep("root"),))
+    plain = make_skill("child", "1.0")
+    assert resolve((root,), (cyclic, plain)) == ["child@1.0", "root@1.0.0"]
 
 
-def test_root_that_is_also_a_dependency_is_reused() -> None:
-    base = make_skill("base")
-    root = make_skill("root", dependencies=[SkillDependency(name="base")])
-    assert len(resolve([root, base], [base, root])) == 2
-
-
-def test_search_backtracks_to_an_older_version() -> None:
-    shared_1 = make_skill("shared", "1.0.0")
-    shared_2 = make_skill("shared", "2.0.0")
-    new_lib = make_skill(
-        "lib", "2.0.0", dependencies=[SkillDependency(name="shared", version=">=2")]
-    )
-    old_lib = make_skill(
-        "lib", "1.0.0", dependencies=[SkillDependency(name="shared", version="<2")]
-    )
-    root = make_skill(
-        "root",
-        dependencies=[
-            SkillDependency(name="lib"),
-            SkillDependency(name="shared", version="<2"),
-        ],
-    )
-    resolved = resolve([root], [shared_1, shared_2, new_lib, old_lib, root])
-    assert "lib@1.0.0" in names(resolved)
-    assert "shared@1.0.0" in names(resolved)
-
-
-def test_missing_dependency_names_the_path() -> None:
-    root = make_skill("root", dependencies=[SkillDependency(name="ghost", version=">=1")])
-    with pytest.raises(SkillDependencyError, match="root -> ghost"):
-        resolve([root], [root])
-
-
-def test_conflicting_constraints_raise() -> None:
-    base = make_skill("base", "1.0.0")
-    root = make_skill(
-        "root",
-        dependencies=[SkillDependency(name="base"), SkillDependency(name="other")],
-    )
-    other = make_skill("other", dependencies=[SkillDependency(name="base", version=">=2")])
-    with pytest.raises(SkillDependencyError):
-        resolve([root], [base, other, root])
-    base_2 = make_skill("base", "2.0.0")
-    pinned = make_skill("pinned", dependencies=[SkillDependency(name="base", version="<2")])
-    root = make_skill(
-        "root", dependencies=[SkillDependency(name="base"), SkillDependency(name="pinned")]
-    )
-    resolved = resolve([root], [base, base_2, pinned, root])
-    assert "base@1.0.0" in names(resolved)
-
-
-def test_root_constraint_conflict_raises_conflict() -> None:
-    base = make_skill("base", "1.0.0")
-    root = make_skill("root", dependencies=[SkillDependency(name="base", version=">=2")])
-    other = make_skill("base", "2.0.0")
-    with pytest.raises(SkillConflictError, match="conflicting"):
-        resolve([root, base], [base, other, root])
-
-
-def test_two_root_revisions_with_one_name_conflict() -> None:
-    with pytest.raises(SkillConflictError, match="multiple root"):
-        resolve([make_skill("a", "1.0.0"), make_skill("a", "2.0.0")], [])
-
-
-def test_cycles_are_reported() -> None:
-    a = make_skill("a", dependencies=[SkillDependency(name="b")])
-    b = make_skill("b", dependencies=[SkillDependency(name="a")])
+def test_cycles_are_reported_with_their_path() -> None:
+    a = make_skill("a", dependencies=(dep("b"),))
+    b = make_skill("b", dependencies=(dep("c"),))
+    c = make_skill("c", dependencies=(dep("a"),))
     with pytest.raises(SkillDependencyCycleError) as caught:
-        resolve([a], [a, b])
-    assert caught.value.path[0] == caught.value.path[-1]
+        resolve((a,), (b, c))
+    assert caught.value.path == ("a", "b", "c", "a")
+    with pytest.raises(SkillDependencyCycleError):
+        resolve((make_skill("self", dependencies=(dep("self"),)),), ())
 
 
-def test_resolution_is_deterministic() -> None:
-    skills = [make_skill(name) for name in ("c", "a", "b")]
-    assert names(resolve(skills, skills)) == ["a@1.0.0", "b@1.0.0", "c@1.0.0"]
+def test_conflicts_and_missing_dependencies() -> None:
+    base1 = make_skill("base", "1.0")
+    left = make_skill("left", dependencies=(dep("base", "==1.0"),))
+    right = make_skill("right", dependencies=(dep("base", "==2.0"),))
+    with pytest.raises(SkillConflictError, match=r"conflicting .* root -> right -> base"):
+        resolve(
+            (make_skill("root", dependencies=(dep("left"), dep("right"))),), (base1, left, right)
+        )
+    with pytest.raises(SkillConflictError, match="conflicting"):
+        resolve(
+            (make_skill("root", dependencies=(dep("base", "==1.0"), dep("left"))),),
+            (base1, make_skill("left", dependencies=(dep("base", ">1"),))),
+        )
+    with pytest.raises(SkillDependencyError, match="missing dependency along path root -> ghost"):
+        resolve((make_skill("root", dependencies=(dep("ghost"),)),), ())
+
+
+def test_duplicate_roots_and_duplicate_catalog_versions() -> None:
+    with pytest.raises(SkillConflictError, match="multiple root"):
+        resolve((make_skill("a"), make_skill("a", "2.0")), ())
+    with pytest.raises(SkillConflictError, match="several active revisions"):
+        resolve((make_skill("root"),), (make_skill("x", "1.0"), make_skill("x", "1.0.0")))
+
+
+def test_versions_compare_by_pep440_equality() -> None:
+    base = make_skill("base", "1.0")
+    root = make_skill("root", dependencies=(dep("base", "==1.0.0"),))
+    assert resolve((root,), (base,)) == ["base@1.0", "root@1.0.0"]
+
+
+def test_deep_chains_do_not_recurse() -> None:
+    depth = 2000
+    chain = [make_skill(f"s{index}") for index in range(depth)]
+    chain = [
+        skill if index == depth - 1 else skill.replace(dependencies=(dep(f"s{index + 1}"),))
+        for index, skill in enumerate(chain)
+    ]
+    limit = sys.getrecursionlimit()
+    assert depth > limit / 2
+    result = resolve((chain[0],), tuple(chain[1:]))
+    assert result[0] == f"s{depth - 1}@1.0.0"
+    assert result[-1] == "s0@1.0.0"
+
+
+def test_max_steps_bounds_backtracking() -> None:
+    base = make_skill("base", "1.0")
+    options = tuple(
+        make_skill("pick", f"{index}.0", dependencies=(dep("base", ">=2"),)) for index in range(10)
+    )
+    root = make_skill("root", dependencies=(dep("pick"),))
+    with pytest.raises(SkillDependencyError, match="missing"):
+        resolve((root,), (base, *options))
+    with pytest.raises(SkillDependencyError, match="gave up after 3"):
+        resolve((root,), (base, *options), max_steps=3)

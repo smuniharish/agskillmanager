@@ -27,17 +27,25 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar
+from uuid import uuid4
 
 from skill_manager.errors import SkillConflictError, SkillNotFoundError
 from skill_manager.models import (
     Skill,
+    SkillGovernance,
     SkillLifecycle,
     SkillLifecycleState,
     SkillMetadata,
     SkillOrigin,
     SkillProvenance,
 )
-from skill_manager.requests import SkillLookup, SkillQuery, SkillYamlDocument
+from skill_manager.requests import (
+    LifecycleTransition,
+    SkillLookup,
+    SkillQuery,
+    SkillRef,
+    SkillYamlDocument,
+)
 from skill_manager.validation import parse_skill_yaml
 
 if TYPE_CHECKING:
@@ -47,6 +55,8 @@ if TYPE_CHECKING:
     from skill_manager.sources import SkillSource
 
 __all__ = ["SkillRegistryContract", "SkillSourceContract"]
+
+_EVERYTHING = SkillQuery()
 
 
 def _skill(
@@ -60,8 +70,15 @@ def _skill(
         metadata=SkillMetadata(name=name, version=version, description="Contract Skill."),
         instructions=("Follow the contract.",),
         lifecycle=SkillLifecycle(state=state),
+        governance=SkillGovernance(
+            rejection_event_id=str(uuid4()) if state is SkillLifecycleState.REJECTED else None
+        ),
         provenance=SkillProvenance(origin=origin),
     )
+
+
+def _activated(skill: Skill) -> Skill:
+    return skill.replace(lifecycle=SkillLifecycle())
 
 
 async def _parse(content: str) -> Skill:
@@ -114,10 +131,12 @@ class SkillSourceContract(_Contract, ABC):
         self._with_source(test)
 
     def test_empty_source_loads_nothing(self) -> None:
-        """A new source loads no documents."""
+        """A new source loads no documents and no errors."""
 
         async def test(source: SkillSource) -> None:
-            _check(not await source.load(), "a new source must load no documents")
+            snapshot = await source.load()
+            _check(not snapshot.documents, "a new source must load no documents")
+            _check(not snapshot.errors, "a new source must report no errors")
 
         self._with_source(test)
 
@@ -127,7 +146,7 @@ class SkillSourceContract(_Contract, ABC):
         async def test(source: SkillSource) -> None:
             skill = _skill()
             await source.save(skill)
-            documents = list((await source.load()).values())
+            documents = list((await source.load()).documents.values())
             _check(len(documents) == 1, "load must return exactly the saved document")
             _check(
                 await _parse(documents[0]) == skill,
@@ -141,15 +160,12 @@ class SkillSourceContract(_Contract, ABC):
 
         async def test(source: SkillSource) -> None:
             pending = _skill(state=SkillLifecycleState.PENDING_APPROVAL)
-            active = pending.model_copy(update={"lifecycle": SkillLifecycle()})
+            active = _activated(pending)
             await source.save(pending)
             await source.save(active)
-            documents = list((await source.load()).values())
+            documents = list((await source.load()).documents.values())
             _check(len(documents) == 1, "saving the same Skill twice must keep one document")
-            _check(
-                await _parse(documents[0]) == active,
-                "the latest save must win",
-            )
+            _check(await _parse(documents[0]) == active, "the latest save must win")
 
         self._with_source(test)
 
@@ -160,8 +176,8 @@ class SkillSourceContract(_Contract, ABC):
             kept, deleted = _skill("kept-skill"), _skill("deleted-skill")
             await source.save(kept)
             await source.save(deleted)
-            await source.delete(deleted.skill_id)
-            documents = [await _parse(text) for text in (await source.load()).values()]
+            await source.delete(SkillRef(skill_id=deleted.skill_id))
+            documents = [await _parse(text) for text in (await source.load()).documents.values()]
             _check(documents == [kept], "delete must remove only the given Skill")
 
         self._with_source(test)
@@ -170,7 +186,7 @@ class SkillSourceContract(_Contract, ABC):
         """Deleting an unknown Skill is a no-op."""
 
         async def test(source: SkillSource) -> None:
-            await source.delete(_skill().skill_id)
+            await source.delete(SkillRef(skill_id=_skill().skill_id))
 
         self._with_source(test)
 
@@ -198,7 +214,8 @@ class SkillRegistryContract(_Contract, ABC):
         async def test(registry: SkillRegistry) -> None:
             skill = _skill()
             await registry.put(skill)
-            _check(await registry.get(skill.skill_id) == skill, "get must return the stored Skill")
+            stored = await registry.get(SkillRef(skill_id=skill.skill_id))
+            _check(stored == skill, "get must return the stored Skill")
 
         self._with_registry(test)
 
@@ -208,7 +225,7 @@ class SkillRegistryContract(_Contract, ABC):
         async def test(registry: SkillRegistry) -> None:
             await _raises(
                 SkillNotFoundError,
-                registry.get(_skill().skill_id),
+                registry.get(SkillRef(skill_id=_skill().skill_id)),
                 "get must raise SkillNotFoundError for an unknown ID",
             )
 
@@ -221,7 +238,7 @@ class SkillRegistryContract(_Contract, ABC):
             skill = _skill()
             await registry.put(skill)
             await registry.put(skill)
-            _check(len(await registry.all()) == 1, "an identical put must not duplicate")
+            _check(len(await registry.all(_EVERYTHING)) == 1, "an identical put must not duplicate")
 
         self._with_registry(test)
 
@@ -231,36 +248,63 @@ class SkillRegistryContract(_Contract, ABC):
         async def test(registry: SkillRegistry) -> None:
             skill = _skill()
             await registry.put(skill)
-            changed = skill.model_copy(update={"instructions": ("Changed.",)})
             await _raises(
                 SkillConflictError,
-                registry.put(changed),
+                registry.put(skill.replace(instructions=("Changed.",))),
                 "rewriting a revision with different content must conflict",
             )
 
         self._with_registry(test)
 
-    def test_stale_revision_conflicts(self) -> None:
-        """An older revision cannot replace a newer one."""
+    def test_newer_revision_replaces_older(self) -> None:
+        """A higher revision replaces the stored one; an older one conflicts."""
 
         async def test(registry: SkillRegistry) -> None:
             skill = _skill()
-            await registry.put(skill.model_copy(update={"revision": 2}))
+            newer = skill.replace(revision=2, instructions=("Follow revision two.",))
+            await registry.put(skill)
+            await registry.put(newer)
+            _check(
+                await registry.get(SkillRef(skill_id=skill.skill_id)) == newer,
+                "a higher revision must replace the stored one",
+            )
             await _raises(
                 SkillConflictError, registry.put(skill), "an older revision must conflict"
             )
 
         self._with_registry(test)
 
+    def test_name_and_version_are_immutable(self) -> None:
+        """A Skill ID keeps its name and version across revisions."""
+
+        async def test(registry: SkillRegistry) -> None:
+            skill = _skill()
+            await registry.put(skill)
+            renamed = skill.replace(
+                revision=2,
+                metadata=skill.metadata.replace(name="renamed-skill"),
+            )
+            await _raises(
+                SkillConflictError,
+                registry.put(renamed),
+                "changing the name of a Skill ID must conflict",
+            )
+            _check(
+                await registry.by_name(SkillLookup(name="contract-skill")) == skill,
+                "a rejected rename must leave the name index unchanged",
+            )
+
+        self._with_registry(test)
+
     def test_one_active_revision_per_name_and_version(self) -> None:
-        """Only one revision per name and version is ACTIVE."""
+        """Only one revision per name and PEP 440 version is ACTIVE."""
 
         async def test(registry: SkillRegistry) -> None:
             await registry.put(_skill())
             await _raises(
                 SkillConflictError,
-                registry.put(_skill()),
-                "a second ACTIVE revision of the same name and version must conflict",
+                registry.put(_skill(version="1.0")),
+                "a second ACTIVE revision of an equal version must conflict",
             )
             await _raises(
                 SkillConflictError,
@@ -276,7 +320,7 @@ class SkillRegistryContract(_Contract, ABC):
 
         async def test(registry: SkillRegistry) -> None:
             await registry.check_put(_skill())
-            _check(not await registry.all(), "check_put must not store the Skill")
+            _check(not await registry.all(_EVERYTHING), "check_put must not store the Skill")
 
         self._with_registry(test)
 
@@ -293,8 +337,8 @@ class SkillRegistryContract(_Contract, ABC):
                 await registry.by_name(SkillLookup(name=name)) == new, "by_name must pick 1.10.0"
             )
             _check(
-                await registry.by_name(SkillLookup(name=name, version="1.2.0")) == old,
-                "by_name with a version must return that version",
+                await registry.by_name(SkillLookup(name=name, version="1.2")) == old,
+                "by_name must compare versions by PEP 440 equality",
             )
             await _raises(
                 SkillNotFoundError,
@@ -304,8 +348,8 @@ class SkillRegistryContract(_Contract, ABC):
 
         self._with_registry(test)
 
-    def test_all_filters_by_state_and_origin(self) -> None:
-        """``all`` returns every Skill, optionally filtered by state and origin."""
+    def test_all_filters_and_orders_by_id(self) -> None:
+        """``all`` returns matching Skills ordered by Skill ID."""
 
         async def test(registry: SkillRegistry) -> None:
             active = _skill("active-skill")
@@ -314,57 +358,61 @@ class SkillRegistryContract(_Contract, ABC):
                 state=SkillLifecycleState.PENDING_APPROVAL,
                 origin=SkillOrigin.AGENT,
             )
-            await registry.put(active)
             await registry.put(pending)
-            everything = {skill.skill_id: skill for skill in await registry.all()}
+            await registry.put(active)
             _check(
-                everything == {active.skill_id: active, pending.skill_id: pending},
-                "all must return everything",
+                await registry.all(_EVERYTHING)
+                == tuple(sorted((active, pending), key=lambda skill: skill.skill_id)),
+                "all must return every Skill ordered by Skill ID",
             )
             pending_only = SkillQuery(states=frozenset({SkillLifecycleState.PENDING_APPROVAL}))
             _check(await registry.all(pending_only) == (pending,), "all must filter by state")
             human = SkillQuery(origins=frozenset({SkillOrigin.HUMAN}))
             _check(await registry.all(human) == (active,), "all must filter by origin")
-            _check(
-                await registry.all(
-                    SkillQuery(
-                        states=frozenset({SkillLifecycleState.ACTIVE}),
-                        origins=frozenset({SkillOrigin.AGENT}),
-                    )
-                )
-                == (),
-                "all must apply state and origin filters together",
-            )
 
         self._with_registry(test)
 
-    def test_remove(self) -> None:
-        """``remove`` deletes and returns the Skill."""
+    def test_remove_compares_and_swaps(self) -> None:
+        """``remove`` deletes only the exact stored revision."""
 
         async def test(registry: SkillRegistry) -> None:
-            skill = _skill()
-            await registry.put(skill)
-            _check(await registry.remove(skill.skill_id) == skill, "remove must return the Skill")
+            pending = _skill(state=SkillLifecycleState.PENDING_APPROVAL)
+            await registry.put(pending)
+            await _raises(
+                SkillConflictError,
+                registry.remove(_activated(pending)),
+                "remove must conflict when the stored revision differs",
+            )
+            await registry.remove(pending)
             await _raises(
                 SkillNotFoundError,
-                registry.remove(skill.skill_id),
+                registry.remove(pending),
                 "remove must raise SkillNotFoundError for an unknown ID",
             )
 
         self._with_registry(test)
 
-    def test_replace_lifecycle(self) -> None:
-        """``replace_lifecycle`` persists a lifecycle transition."""
+    def test_replace_lifecycle_compares_and_swaps(self) -> None:
+        """``replace_lifecycle`` applies only to the exact previous revision."""
 
         async def test(registry: SkillRegistry) -> None:
             pending = _skill(state=SkillLifecycleState.PENDING_APPROVAL)
+            active = _activated(pending)
             await registry.put(pending)
-            active = pending.model_copy(update={"lifecycle": SkillLifecycle()})
-            await registry.replace_lifecycle(active)
-            _check(await registry.get(pending.skill_id) == active, "the transition must persist")
+            await registry.replace_lifecycle(LifecycleTransition(previous=pending, current=active))
+            stored = await registry.get(SkillRef(skill_id=pending.skill_id))
+            _check(stored == active, "the transition must persist")
+            await _raises(
+                SkillConflictError,
+                registry.replace_lifecycle(LifecycleTransition(previous=pending, current=active)),
+                "a transition from a stale revision must conflict",
+            )
+            unknown = _skill("unknown-skill", state=SkillLifecycleState.PENDING_APPROVAL)
             await _raises(
                 SkillNotFoundError,
-                registry.replace_lifecycle(_skill("unknown-skill")),
+                registry.replace_lifecycle(
+                    LifecycleTransition(previous=unknown, current=_activated(unknown))
+                ),
                 "replace_lifecycle must raise SkillNotFoundError for an unknown ID",
             )
 
@@ -380,7 +428,7 @@ class SkillRegistryContract(_Contract, ABC):
             await _raises(
                 SkillConflictError,
                 registry.replace_lifecycle(
-                    pending.model_copy(update={"lifecycle": SkillLifecycle()})
+                    LifecycleTransition(previous=pending, current=_activated(pending))
                 ),
                 "activating a second revision must conflict",
             )

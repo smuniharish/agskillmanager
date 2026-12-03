@@ -69,16 +69,24 @@ A provider that creates its engine (from `setup` or the defaults) closes it in
 default provider it creates and leaves an injected provider open. Use
 `scope=Scope(...)` to keep Skills in their own tenant and collection when sharing an engine.
 
-Implement `DiscoveryProvider` (`index(skills)` and `discover(DiscoverSkillsRequest)`)
-to replace RetrievalLoom entirely.
+Implement `DiscoveryProvider` (`index(IndexSkillsRequest)` and
+`discover(DiscoverSkillsRequest)`) to replace RetrievalLoom entirely. Provider
+output is not trusted: the manager keeps only `ACTIVE` Skills from its own catalog
+that match the request, removes duplicates and caps the result at `top_k`.
 
 ## Dependencies
 
-Requirements use PEP 440 constraints such as `>=1,<2`, or `*`. Resolution prefers
-the highest matching active version and backtracks when another branch constrains
-it. One revision is selected per name. Cycles report their path; missing or
-conflicting requirements raise errors. Bundle order is deterministic,
-dependencies before dependents.
+Requirements use PEP 440 constraints such as `>=1,<2`, or `*` (the default; an
+empty version is invalid). Resolution prefers the highest matching active version
+and backtracks when another branch constrains it. One revision is selected per
+name. Cycles report their path; missing or conflicting requirements raise errors.
+Bundle order is deterministic, dependencies before dependents.
+
+Backtracking is bounded: resolution gives up with `SkillDependencyError` after
+`max_steps` candidate selections (`SkillManagerConfig.dependency_max_steps` for
+bundles, `ResolveDependenciesRequest(roots=..., catalog=..., max_steps=...)` for the
+public `resolve_dependencies`; default 100,000). Roots must be 1 to 100 distinct
+`ACTIVE` Skills.
 
 ## MCP capabilities
 
@@ -87,6 +95,8 @@ Inject a fully configured `MCPRuntime(RuntimeConfig(...))` through
 mcp-capability-router `RetrieveRequest` limited by `capability_candidate_limit`
 and narrowed by the `SkillManagerConfig` options `capability_type`,
 `capability_server_id`, `capability_filter` and `include_unhealthy_capabilities`.
-Requirements match exact names or IDs;
-the lowest capability ID breaks ties. Results use a bounded LRU invalidated by
-refresh. Transport, execution and access controls belong to the runtime and application.
+Distinct requirements of one bundle resolve concurrently, at most
+`capability_concurrency` (default 8) at a time. Requirements match exact names or
+IDs; the router's best-first ranking is preserved, so the first ranked match wins.
+Results use a bounded LRU invalidated by refresh. Transport, execution and access
+controls belong to the runtime and application.

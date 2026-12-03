@@ -4,12 +4,17 @@
     {
       "id": 1,
       "prompt": "Implement a custom YAML source for our object store.",
-      "expected_output": "Async SkillSource subclass, stable locators, idempotent save/delete, passing contracts."
+      "expected_output": "Async SkillSource subclass whose load() returns SkillSourceSnapshot with per-locator errors, atomic idempotent save, delete(SkillRef) ignoring unknown IDs, passing SkillSourceContract."
     },
     {
       "id": 2,
       "prompt": "Add semantic retrieval with our embedding client.",
       "expected_output": "RetrievalLoom EmbeddingModelABC with declared dimensions passed via Components to RetrievalLoomDiscoveryProvider; no framework dependency in core."
+    },
+    {
+      "id": 3,
+      "prompt": "Implement a SkillRegistry on our document database.",
+      "expected_output": "SkillRegistry subclass with get(SkillRef), by_name(SkillLookup), all(SkillQuery) ordered by ID, compare-and-swap remove and replace_lifecycle, passing SkillRegistryContract (check_source.py --registry)."
     }
   ]
 }
