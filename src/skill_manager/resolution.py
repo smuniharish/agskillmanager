@@ -16,7 +16,7 @@ from skill_manager.errors import (
 from skill_manager.models import Skill, SkillDependency, SkillLifecycleState
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from skill_manager.requests import ResolveDependenciesRequest
 
 
 @dataclass(frozen=True)
@@ -26,8 +26,8 @@ class _Requirement:
     path: tuple[str, ...]
 
 
-def resolve_dependencies(roots: Iterable[Skill], catalog: Iterable[Skill]) -> tuple[Skill, ...]:
-    """Resolve the transitive dependencies of ``roots`` against the active ``catalog``.
+def resolve_dependencies(request: ResolveDependenciesRequest) -> tuple[Skill, ...]:
+    """Resolve the transitive dependencies of the roots against the active catalog.
 
     The search prefers the highest matching version of each dependency and
     backtracks when a later constraint rules it out. One revision is chosen per
@@ -43,11 +43,11 @@ def resolve_dependencies(roots: Iterable[Skill], catalog: Iterable[Skill]) -> tu
         SkillConflictError: If two roots share a name or constraints conflict.
     """
     available = tuple(
-        skill for skill in catalog if skill.lifecycle.state is SkillLifecycleState.ACTIVE
+        skill for skill in request.catalog if skill.lifecycle.state is SkillLifecycleState.ACTIVE
     )
     sorted_roots = tuple(
         sorted(
-            roots,
+            request.roots,
             key=lambda item: (item.metadata.name, Version(item.metadata.version), item.skill_id),
         )
     )

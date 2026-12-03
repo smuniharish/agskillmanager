@@ -49,26 +49,35 @@ pip install "agskillmanager[all]"
 ```python
 import asyncio
 
-from skill_manager import Skill, SkillManager, SkillMetadata
+from skill_manager import (
+    BuildBundleRequest,
+    DiscoverSkillsRequest,
+    RegisterSkillRequest,
+    Skill,
+    SkillManager,
+    SkillMetadata,
+)
 
 
 async def main() -> None:
     async with SkillManager() as manager:
         skill = await manager.register_skill(
-            Skill(
-                metadata=SkillMetadata(
-                    name="incident-review",
-                    version="1.0.0",
-                    description="Review incidents using verified evidence.",
-                ),
-                instructions=(
-                    "Separate confirmed facts from hypotheses.",
-                    "Report unresolved risks explicitly.",
-                ),
+            RegisterSkillRequest(
+                skill=Skill(
+                    metadata=SkillMetadata(
+                        name="incident-review",
+                        version="1.0.0",
+                        description="Review incidents using verified evidence.",
+                    ),
+                    instructions=(
+                        "Separate confirmed facts from hypotheses.",
+                        "Report unresolved risks explicitly.",
+                    ),
+                )
             )
         )
-        matches = await manager.discover("review incident", top_k=1)
-        bundle = await manager.build_bundle(matches)
+        matches = await manager.discover(DiscoverSkillsRequest(query="review incident", top_k=1))
+        bundle = await manager.build_bundle(BuildBundleRequest(skills=tuple(matches)))
         print(skill.skill_id)
         print("\n".join(bundle.instructions))
 
@@ -76,7 +85,8 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Add a `FilesystemSkillSource` for YAML persistence, or inject a PostgreSQL registry
+Every operation takes one validated request object. Pass a
+`SkillManagerSetup(sources=(FilesystemSkillSource(...),))` for YAML persistence, or inject a PostgreSQL registry
 for a shared catalog. Enable `require_human_approval=True` when generating untrusted
 instructions. Restart-safe review needs durable registry and feedback storage.
 
@@ -84,12 +94,12 @@ instructions. Restart-safe review needs durable registry and feedback storage.
 
 | Runtime | Inject through | Configure in that runtime |
 |---|---|---|
-| feedback-manager | `feedback_manager=` | Storage, routing, policies and learning |
-| mcp-capability-router | `mcp_runtime=` | Registry, retrieval, transport, auth, resilience |
-| refresh-engine | `refresh_engine=` | Source, operation, fingerprint, storage and events |
-| agxai | `xai_runtime=` | Provenance, disclosure, explanation and plugins |
-| retrievalloom | `discovery=RetrievalLoomDiscoveryProvider(...)` | Embeddings, reranker, NLI, indexes, stores and retrieval config |
-| xstructured | `XStructuredSkillGenerator(...)` | Runnable, repair and structured-output options |
+| feedback-manager | `SkillManagerSetup(feedback_manager=...)` | Storage, routing, policies and learning |
+| mcp-capability-router | `SkillManagerSetup(mcp_runtime=...)` | Registry, retrieval, transport, auth, resilience |
+| refresh-engine | `SkillManagerSetup(refresh_engine=...)` | Source, operation, fingerprint, storage and events |
+| agxai | `SkillManagerSetup(xai_runtime=...)` | Provenance, disclosure, explanation and plugins |
+| retrievalloom | `SkillManagerSetup(discovery=RetrievalLoomDiscoveryProvider(RetrievalLoomDiscoveryConfig(...)))` | Embeddings, reranker, NLI, indexes, stores and retrieval config |
+| xstructured | `GenerateSkillRequest(generator=XStructuredSkillGenerator(XStructuredSkillGeneratorConfig(...)))` | Runnable, repair and structured-output options |
 
 Caller-created collaborators remain caller-owned. See the full
 [customization matrix](https://agskillmanager.readthedocs.io/en/latest/integrations/customization/).

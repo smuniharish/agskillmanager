@@ -47,7 +47,7 @@ def test_config_defaults_and_bounds() -> None:
     assert config.allow_agent_skill_creation
     assert not config.require_human_approval
     with pytest.raises(ValidationError):
-        SkillManagerConfig.model_validate({"max_document_bytes": 0})
+        SkillManagerConfig.model_validate({"max_document_bytes": 0})  # pyrefly: ignore[bad-argument-type]
     with pytest.raises(ValidationError):
         SkillManagerConfig(unknown=True)  # pyrefly: ignore[unexpected-keyword]
 

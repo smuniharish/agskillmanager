@@ -8,9 +8,9 @@ description: >-
   framework-specific integrations. For ordinary registration, approval,
   discovery or bundle usage use the agskillmanager skill instead.
 license: Apache-2.0
-compatibility: Python 3.12-3.14 with agskillmanager 2.x. Templates and contract runner work offline.
+compatibility: Python 3.12-3.14 with agskillmanager 3.x. Templates and contract runner work offline.
 metadata:
-  version: "2.0.0"
+  version: "3.0.0"
   documentation: "https://agskillmanager.readthedocs.io/en/latest/api/extensions/"
 ---
 
@@ -48,4 +48,8 @@ Use existing async ABC seams. Never introduce a second lifecycle or storage faca
 
 Discovery runs on `RetrievalLoomDiscoveryProvider`. For semantic search, reranking or
 NLI implement RetrievalLoom's `EmbeddingModelABC`, `RerankerABC` or `NLIABC` and pass
-them as `Components`; do not add another abstraction. All package extension points are ABCs.
+them as `Components` inside
+`RetrievalLoomDiscoveryConfig(setup=EngineSetup(components=Components(...)))`; do not
+add another abstraction. All package extension points are ABCs, and their methods
+take the same request objects as the manager: `DiscoveryProvider.discover(DiscoverSkillsRequest)`,
+`SkillRegistry.by_name(SkillLookup)` and `SkillRegistry.all(SkillQuery | None)`.

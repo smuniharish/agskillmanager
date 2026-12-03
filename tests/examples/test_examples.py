@@ -31,7 +31,12 @@ OFFLINE = {
     "custom_framework.py": ["Plain Python agent context", "Remove personal information"],
     "refresh.py": ["Catalog refreshed", "Refresh status"],
     "xai_decisions.py": ["Decision explanation", "generate_skill", "build_bundle"],
-    "customization_matrix.py": ["Injected collaborators", "skill.approved"],
+    "customization_matrix.py": [
+        "Injected collaborators",
+        "skill.approved",
+        "xstructured-review",
+        "OpenTelemetry spans",
+    ],
 }
 LLM = {
     "llm_skill_generation.py": "Generated review candidate",

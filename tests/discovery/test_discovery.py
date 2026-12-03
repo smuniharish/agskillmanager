@@ -3,12 +3,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from pydantic import ValidationError
 from retrievalloom import (
     Components,
     DeleteReport,
+    DeleteRequest,
     DocumentInput,
+    EngineSetup,
+    IngestionRequest,
     IngestReport,
     RetrievalEngine,
+    RetrievalExecutionConfig,
+    RetrievalRequest,
     RetrievalResult,
     Scope,
     SourceDescriptor,
@@ -17,20 +23,23 @@ from retrievalloom import (
 
 from skill_manager import (
     DEFAULT_SCOPE,
+    DiscoverSkillsRequest,
     DiscoveryProvider,
+    RegisterSkillRequest,
+    RetrievalLoomDiscoveryConfig,
     RetrievalLoomDiscoveryProvider,
     Skill,
     SkillDiscoveryError,
+    SkillDiscoveryFilters,
     SkillLifecycleState,
     SkillManager,
-    matches_filters,
+    SkillManagerSetup,
     skill_document,
-    validate_filters,
 )
 from tests.helpers import KeywordEmbeddingModel, make_skill
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
 TICKET = make_skill(
     "summarize-ticket",
@@ -46,16 +55,25 @@ PENDING = make_skill(
 CATALOG = (TICKET, INVOICE, DEPLOY, PENDING)
 
 
+def ask(query: str, top_k: int = 5, **filters: str) -> DiscoverSkillsRequest:
+    return DiscoverSkillsRequest(query=query, top_k=top_k, filters=SkillDiscoveryFilters(**filters))
+
+
+def provider_with(**values: Any) -> RetrievalLoomDiscoveryProvider:
+    return RetrievalLoomDiscoveryProvider(RetrievalLoomDiscoveryConfig(**values))
+
+
 def test_filters() -> None:
-    validate_filters(None)
-    validate_filters({"name": "x", "version": "1", "tag": "t", "capability": "c"})
-    with pytest.raises(SkillDiscoveryError, match="owner"):
-        validate_filters({"owner": "me"})
-    assert matches_filters(TICKET, None)
-    assert matches_filters(TICKET, {"tag": "support", "capability": "tickets.read"})
-    assert matches_filters(DEPLOY, {"name": "deploy-service", "version": "2.0.0"})
-    assert not matches_filters(TICKET, {"tag": "billing"})
-    assert not matches_filters(PENDING, None)
+    assert ask("x").matches(TICKET)
+    assert ask("x", tag="support", capability="tickets.read").matches(TICKET)
+    assert ask("x", name="deploy-service", version="2.0.0").matches(DEPLOY)
+    assert not ask("x", tag="billing").matches(TICKET)
+    assert not ask("x").matches(PENDING)
+    assert SkillDiscoveryFilters().matches(PENDING)
+    with pytest.raises(ValidationError, match="owner"):
+        SkillDiscoveryFilters(owner="me")  # pyrefly: ignore[unexpected-keyword]
+    with pytest.raises(ValidationError, match="top_k"):
+        DiscoverSkillsRequest(query="x", top_k=0)  # pyrefly: ignore[bad-argument-type]
 
 
 def test_skill_document_includes_searchable_fields() -> None:
@@ -64,26 +82,29 @@ def test_skill_document_includes_searchable_fields() -> None:
         assert text in document
 
 
-def test_constructor_validation() -> None:
-    with pytest.raises(ValueError, match="candidate_pool_size"):
-        RetrievalLoomDiscoveryProvider(candidate_pool_size=0)
-    with pytest.raises(ValueError, match="either engine"):
-        RetrievalLoomDiscoveryProvider(RetrievalEngine(), components=Components())
+def test_config_validation() -> None:
+    with pytest.raises(ValidationError, match="candidate_pool_size"):
+        RetrievalLoomDiscoveryConfig(candidate_pool_size=0)  # pyrefly: ignore[bad-argument-type]
+    with pytest.raises(ValidationError, match="either engine"):
+        RetrievalLoomDiscoveryConfig(engine=RetrievalEngine(EngineSetup()), setup=EngineSetup())
+    with pytest.raises(ValidationError, match="setup"):
+        RetrievalLoomDiscoveryConfig(setup=object())  # pyrefly: ignore[bad-argument-type]
 
 
 async def test_hybrid_discovery_ranks_filters_and_tolerates_typos() -> None:
     provider = RetrievalLoomDiscoveryProvider()
     assert provider.scope == DEFAULT_SCOPE
+    assert provider.config == RetrievalLoomDiscoveryConfig()
     await provider.index(CATALOG)
-    assert await provider.discover("explain invoice", top_k=1) == [INVOICE]
-    assert await provider.discover("suport tickt") == [TICKET]
-    assert PENDING not in await provider.discover("draft ticket", top_k=10)
-    assert await provider.discover("ticket", filters={"tag": "billing"}) == []
-    assert await provider.discover("ticket", filters={"capability": "tickets.read"}) == [TICKET]
-    assert await provider.discover(
-        "deploy", filters={"name": "deploy-service", "version": "2.0.0"}
-    ) == [DEPLOY]
-    assert await provider.discover("nothing-relevant-zzz") == []
+    assert await provider.discover(ask("explain invoice", top_k=1)) == [INVOICE]
+    assert await provider.discover(ask("suport tickt")) == [TICKET]
+    assert PENDING not in await provider.discover(ask("draft ticket", top_k=10))
+    assert await provider.discover(ask("ticket", tag="billing")) == []
+    assert await provider.discover(ask("ticket", capability="tickets.read")) == [TICKET]
+    assert await provider.discover(ask("deploy", name="deploy-service", version="2.0.0")) == [
+        DEPLOY
+    ]
+    assert await provider.discover(ask("nothing-relevant-zzz")) == []
     await provider.aclose()
 
 
@@ -91,37 +112,37 @@ async def test_empty_query_lists_active_filtered_skills() -> None:
     provider = RetrievalLoomDiscoveryProvider()
     await provider.index(CATALOG)
     expected = sorted((TICKET, INVOICE, DEPLOY), key=lambda skill: skill.skill_id)
-    assert await provider.discover("  ", top_k=10) == expected
-    assert await provider.discover("", top_k=1) == expected[:1]
-    assert await provider.discover("", filters={"tag": "billing"}) == [INVOICE]
-
-
-async def test_argument_validation() -> None:
-    provider = RetrievalLoomDiscoveryProvider()
-    with pytest.raises(SkillDiscoveryError, match="top_k"):
-        await provider.discover("x", top_k=0)
-    with pytest.raises(SkillDiscoveryError, match="unsupported"):
-        await provider.discover("x", filters={"owner": "me"})
+    assert await provider.discover(ask("  ", top_k=10)) == expected
+    assert await provider.discover(ask("", top_k=1)) == expected[:1]
+    assert await provider.discover(ask("", tag="billing")) == [INVOICE]
+    await provider.aclose()
 
 
 class CountingEngine(RetrievalEngine):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(EngineSetup())
         self.ingested: list[list[str]] = []
         self.deleted: list[list[str]] = []
+        self.ingestions: list[IngestionRequest] = []
+        self.retrievals: list[RetrievalRequest] = []
 
-    async def ingest(self, documents: Sequence[DocumentInput], **values: Any) -> IngestReport:
-        self.ingested.append([document.id for document in documents])
-        return await super().ingest(documents, **values)
+    async def ingest(self, request: IngestionRequest) -> IngestReport:
+        self.ingestions.append(request)
+        self.ingested.append([document.id for document in request.documents])
+        return await super().ingest(request)
 
-    async def delete(self, document_ids: Sequence[str], **values: Any) -> DeleteReport:
-        self.deleted.append(list(document_ids))
-        return await super().delete(document_ids, **values)
+    async def delete(self, request: DeleteRequest) -> DeleteReport:
+        self.deleted.append(list(request.document_ids))
+        return await super().delete(request)
+
+    async def retrieve(self, request: RetrievalRequest) -> RetrievalResult:
+        self.retrievals.append(request)
+        return await super().retrieve(request)
 
 
 async def test_reindex_ingests_only_changes_and_deletes_removed_skills() -> None:
     engine = CountingEngine()
-    provider = RetrievalLoomDiscoveryProvider(engine)
+    provider = provider_with(engine=engine)
     await provider.index(CATALOG)
     assert engine.ingested == [[TICKET.skill_id, INVOICE.skill_id, DEPLOY.skill_id]]
     await provider.index(CATALOG)
@@ -132,17 +153,45 @@ async def test_reindex_ingests_only_changes_and_deletes_removed_skills() -> None
     await provider.index((renamed, DEPLOY))
     assert engine.ingested[-1] == [renamed.skill_id]
     assert engine.deleted == [[INVOICE.skill_id]]
-    assert await provider.discover("invoice") == []
-    assert await provider.discover("triage alerts") == [renamed]
+    assert await provider.discover(ask("invoice")) == []
+    assert await provider.discover(ask("triage alerts")) == [renamed]
     await provider.aclose()
     assert engine.state.value != "closed"
     await engine.close()
 
 
+async def test_config_is_forwarded_to_every_engine_request() -> None:
+    engine = CountingEngine()
+    scope = Scope(tenant_id="acme", collection="skills")
+    execution = RetrievalExecutionConfig(fuzzy=False)
+    provider = provider_with(
+        engine=engine,
+        scope=scope,
+        execution=execution,
+        claims=("team:support",),
+        principal="agent-1",
+        ingest_batch_size=2,
+        candidate_pool_size=3,
+    )
+    await provider.index(CATALOG)
+    assert [len(batch) for batch in engine.ingested] == [2, 1]
+    assert {(item.scope, item.principal) for item in engine.ingestions} == {(scope, "agent-1")}
+    assert await provider.discover(ask("invoice", top_k=1)) == [INVOICE]
+    sent = engine.retrievals[0]
+    assert (sent.scope, sent.claims, sent.principal, sent.top_k) == (
+        scope,
+        ("team:support",),
+        "agent-1",
+        3,
+    )
+    assert sent.execution == execution
+    await engine.close()
+
+
 async def test_results_are_checked_against_the_indexed_catalog() -> None:
-    engine = RetrievalEngine()
+    engine = RetrievalEngine(EngineSetup())
     scope = Scope(tenant_id="shared", collection="skills")
-    provider = RetrievalLoomDiscoveryProvider(engine, scope=scope)
+    provider = provider_with(engine=engine, scope=scope)
     await provider.index((TICKET,))
     stale = DocumentInput(
         id=TICKET.skill_id,
@@ -155,25 +204,25 @@ async def test_results_are_checked_against_the_indexed_catalog() -> None:
         source=SourceDescriptor(uri="kb://stranger"),
         representations=[TextRepresentation(text="ticket stranger")],
     )
-    await engine.ingest([stale, stranger], scope=scope)
-    assert await provider.discover("ticket", filters={"tag": "billing"}) == []
-    assert await provider.discover("ticket", top_k=5) == [TICKET]
+    await engine.ingest(IngestionRequest(documents=(stale, stranger), scope=scope))
+    assert await provider.discover(ask("ticket", tag="billing")) == []
+    assert await provider.discover(ask("ticket")) == [TICKET]
     await engine.close()
 
 
 async def test_semantic_search_uses_the_configured_embedding_model() -> None:
-    provider = RetrievalLoomDiscoveryProvider(
-        components=Components(embedding=KeywordEmbeddingModel())
+    provider = provider_with(
+        setup=EngineSetup(components=Components(embedding=KeywordEmbeddingModel()))
     )
     await provider.index(CATALOG)
-    assert (await provider.discover("invoice invoice", top_k=1)) == [INVOICE]
+    assert (await provider.discover(ask("invoice invoice", top_k=1))) == [INVOICE]
     await provider.aclose()
     assert provider.engine.state.value == "closed"
 
 
 class FailingEngine(RetrievalEngine):
     def __init__(self, fail: str) -> None:
-        super().__init__()
+        super().__init__(EngineSetup())
         self.fail = fail
 
     async def initialize(self) -> None:
@@ -181,20 +230,20 @@ class FailingEngine(RetrievalEngine):
             raise RuntimeError("down")
         await super().initialize()
 
-    async def ingest(self, documents: Sequence[DocumentInput], **values: Any) -> IngestReport:
+    async def ingest(self, request: IngestionRequest) -> IngestReport:
         if self.fail == "ingest":
             raise RuntimeError("down")
-        report = await super().ingest(documents, **values)
+        report = await super().ingest(request)
         if self.fail == "rejected":
             item = report.documents[0]
             rejected = item.model_copy(update={"outcome": type(item.outcome)("rejected")})
             return report.model_copy(update={"documents": (rejected, *report.documents[1:])})
         return report
 
-    async def retrieve(self, query: str, **values: Any) -> RetrievalResult:
+    async def retrieve(self, request: RetrievalRequest) -> RetrievalResult:
         if self.fail == "retrieve":
             raise RuntimeError("down")
-        return await super().retrieve(query, **values)
+        return await super().retrieve(request)
 
 
 @pytest.mark.parametrize(
@@ -206,29 +255,29 @@ class FailingEngine(RetrievalEngine):
     ],
 )
 async def test_index_failures_raise_discovery_errors(fail: str, message: str) -> None:
-    provider = RetrievalLoomDiscoveryProvider(FailingEngine(fail))
+    provider = provider_with(engine=FailingEngine(fail))
     with pytest.raises(SkillDiscoveryError, match=message):
         await provider.index(CATALOG)
 
 
 async def test_initialize_failure_also_surfaces_from_discover() -> None:
-    provider = RetrievalLoomDiscoveryProvider(FailingEngine("initialize"))
+    provider = provider_with(engine=FailingEngine("initialize"))
     with pytest.raises(SkillDiscoveryError, match="initialize"):
-        await provider.discover("ticket")
+        await provider.discover(ask("ticket"))
 
 
 async def test_retrieval_failure_raises_discovery_error() -> None:
-    provider = RetrievalLoomDiscoveryProvider(FailingEngine("retrieve"))
+    provider = provider_with(engine=FailingEngine("retrieve"))
     await provider.index(CATALOG)
     with pytest.raises(SkillDiscoveryError, match="retrieval failed"):
-        await provider.discover("ticket")
+        await provider.discover(ask("ticket"))
 
 
 async def test_manager_closes_only_its_own_provider() -> None:
     injected = RetrievalLoomDiscoveryProvider()
-    async with SkillManager(discovery=injected) as manager:
-        await manager.register_skill(INVOICE)
-        assert await manager.discover("invoice") == [INVOICE]
+    async with SkillManager(SkillManagerSetup(discovery=injected)) as manager:
+        await manager.register_skill(RegisterSkillRequest(skill=INVOICE))
+        assert await manager.discover(ask("invoice")) == [INVOICE]
     assert injected.engine.state.value != "closed"
     await injected.aclose()
 
@@ -238,9 +287,8 @@ async def test_discovery_provider_default_aclose_is_a_no_op() -> None:
         async def index(self, skills: Sequence[Skill]) -> None:
             del skills
 
-        async def discover(
-            self, query: str, *, top_k: int = 5, filters: Mapping[str, Any] | None = None
-        ) -> list[Skill]:
+        async def discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
+            del request
             return []
 
     await Static().aclose()

@@ -4,17 +4,35 @@ import asyncio
 
 from _shared import SampleGenerator, show
 
-from skill_manager import SkillManager, SkillManagerConfig
+from skill_manager import (
+    ApproveSkillRequest,
+    GenerateSkillRequest,
+    RejectSkillRequest,
+    SkillManager,
+    SkillManagerConfig,
+    SkillManagerSetup,
+)
 
 
 async def main() -> None:
-    async with SkillManager(config=SkillManagerConfig(require_human_approval=True)) as manager:
-        pending = await manager.generate_skill(SampleGenerator(), "Summarize safely")
-        await manager.reject_skill(pending.skill_id, feedback="Include a privacy check.")
-        revised = await manager.generate_skill(
-            SampleGenerator(), "Apply reviewer feedback", parent_skill_id=pending.skill_id
+    setup = SkillManagerSetup(config=SkillManagerConfig(require_human_approval=True))
+    async with SkillManager(setup) as manager:
+        pending = await manager.generate_skill(
+            GenerateSkillRequest(generator=SampleGenerator(), input="Summarize safely")
         )
-        approved = await manager.approve_skill(revised.skill_id, reviewer="example-reviewer")
+        await manager.reject_skill(
+            RejectSkillRequest(skill_id=pending.skill_id, feedback="Include a privacy check.")
+        )
+        revised = await manager.generate_skill(
+            GenerateSkillRequest(
+                generator=SampleGenerator(),
+                input="Apply reviewer feedback",
+                parent_skill_id=pending.skill_id,
+            )
+        )
+        approved = await manager.approve_skill(
+            ApproveSkillRequest(skill_id=revised.skill_id, reviewer="example-reviewer")
+        )
         show(
             "Approved revision",
             {

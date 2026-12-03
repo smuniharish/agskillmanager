@@ -7,11 +7,18 @@ import re
 from typing import TYPE_CHECKING
 
 from _shared import sample_skill, show
-from retrievalloom import Components
+from retrievalloom import Components, EngineSetup
 from retrievalloom.contracts.component import ComponentInfo, make_info
 from retrievalloom.contracts.models import EmbeddingModelABC, RerankerABC, RerankScore
 
-from skill_manager import RetrievalLoomDiscoveryProvider, SkillManager
+from skill_manager import (
+    DiscoverSkillsRequest,
+    RegisterSkillRequest,
+    RetrievalLoomDiscoveryConfig,
+    RetrievalLoomDiscoveryProvider,
+    SkillManager,
+    SkillManagerSetup,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -65,16 +72,27 @@ class OverlapReranker(RerankerABC):
 
 async def main() -> None:
     discovery = RetrievalLoomDiscoveryProvider(
-        components=Components(embedding=VocabularyEmbedding(), reranker=OverlapReranker()),
-        candidate_pool_size=10,
+        RetrievalLoomDiscoveryConfig(
+            setup=EngineSetup(
+                components=Components(embedding=VocabularyEmbedding(), reranker=OverlapReranker())
+            ),
+            candidate_pool_size=10,
+        )
     )
     try:
-        async with SkillManager(discovery=discovery) as manager:
-            await manager.register_skill(sample_skill("summarize-ticket"))
-            await manager.register_skill(sample_skill("explain-invoice"))
+        async with SkillManager(SkillManagerSetup(discovery=discovery)) as manager:
+            await manager.register_skill(
+                RegisterSkillRequest(skill=sample_skill("summarize-ticket"))
+            )
+            await manager.register_skill(
+                RegisterSkillRequest(skill=sample_skill("explain-invoice"))
+            )
             show(
                 "Semantic matches",
-                [s.metadata.name for s in await manager.discover("invoice", top_k=1)],
+                [
+                    s.metadata.name
+                    for s in await manager.discover(DiscoverSkillsRequest(query="invoice", top_k=1))
+                ],
             )
     finally:
         await discovery.aclose()

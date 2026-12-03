@@ -4,13 +4,13 @@ import asyncio
 
 from _shared import sample_skill, show
 
-from skill_manager import SkillManager
+from skill_manager import BuildBundleRequest, RegisterSkillRequest, SkillManager
 
 
 async def main() -> None:
     async with SkillManager() as manager:
-        await manager.register_skill(sample_skill())
-        bundle = await manager.build_bundle(["summarize-ticket"])
+        await manager.register_skill(RegisterSkillRequest(skill=sample_skill()))
+        bundle = await manager.build_bundle(BuildBundleRequest(skills=("summarize-ticket",)))
         system_prompt = "\n".join(bundle.instructions)
         show(
             "Plain Python agent context", {"system": system_prompt, "task": "Summarize ticket #42"}

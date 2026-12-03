@@ -12,8 +12,14 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
-from skill_manager import SkillManager
-from skill_manager.otel import OpenTelemetrySkillObservabilitySink
+from skill_manager import (
+    BuildBundleRequest,
+    DiscoverSkillsRequest,
+    RegisterSkillRequest,
+    SkillManager,
+    SkillManagerSetup,
+)
+from skill_manager.otel import OpenTelemetrySinkConfig, OpenTelemetrySkillObservabilitySink
 
 
 async def main() -> None:
@@ -30,13 +36,13 @@ async def main() -> None:
         ],
     )
     sink = OpenTelemetrySkillObservabilitySink(
-        tracer_provider=traces, meter_provider=metrics, owns_providers=True
+        OpenTelemetrySinkConfig(tracer_provider=traces, meter_provider=metrics, owns_providers=True)
     )
     try:
-        async with SkillManager(observability_sink=sink) as manager:
-            await manager.register_skill(sample_skill())
-            await manager.discover("ticket")
-            await manager.build_bundle(["summarize-ticket"])
+        async with SkillManager(SkillManagerSetup(observability_sink=sink)) as manager:
+            await manager.register_skill(RegisterSkillRequest(skill=sample_skill()))
+            await manager.discover(DiscoverSkillsRequest(query="ticket"))
+            await manager.build_bundle(BuildBundleRequest(skills=("summarize-ticket",)))
     finally:
         await sink.aclose()
     show("OTel export complete", {"endpoint": endpoint, "service": "agskillmanager-example"})

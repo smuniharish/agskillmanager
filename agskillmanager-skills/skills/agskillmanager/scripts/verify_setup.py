@@ -7,20 +7,29 @@ import asyncio
 import importlib
 import json
 
-from skill_manager import Skill, SkillManager, SkillMetadata, __version__
+from skill_manager import (
+    BuildBundleRequest,
+    RegisterSkillRequest,
+    Skill,
+    SkillManager,
+    SkillMetadata,
+    __version__,
+)
 
 
 async def verify() -> None:
     async with SkillManager() as manager:
         skill = await manager.register_skill(
-            Skill(
-                metadata=SkillMetadata(
-                    name="setup-check", version="1.0.0", description="Verify setup."
-                ),
-                instructions=("Return a validated bundle.",),
+            RegisterSkillRequest(
+                skill=Skill(
+                    metadata=SkillMetadata(
+                        name="setup-check", version="1.0.0", description="Verify setup."
+                    ),
+                    instructions=("Return a validated bundle.",),
+                )
             )
         )
-        bundle = await manager.build_bundle([skill])
+        bundle = await manager.build_bundle(BuildBundleRequest(skills=(skill,)))
         assert bundle.dependency_order == (skill.skill_id,)
 
 
