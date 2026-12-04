@@ -172,18 +172,15 @@ convention = "google"
 runtime-evaluated-base-classes = ["pydantic.BaseModel", "skill_manager.models.FrozenModel"]
 
 [tool.ruff.lint.per-file-ignores]
-# Docstring and unused-argument rules apply to the package; examples, scripts, and
-# tests implement framework callbacks and fakes whose signatures are fixed.
-"examples/**/*.py" = ["ARG", "D", "S311", "T201"]
-"scripts/**/*.py" = ["ARG", "D", "T201"]
-"benchmarks/**/*.py" = ["ARG", "D", "T201"]
-"tests/**/*.py" = ["A002", "ARG", "D", "S101", "S105", "S106", "S108"]
+# Docstring rules apply to the package; examples and tests implement framework
+# callbacks and fakes whose signatures are fixed.
+"examples/**/*.py" = ["ARG", "D", "T201"]
+"scripts/**/*.py" = ["D", "T201"]
+"benchmarks/**/*.py" = ["D", "T201"]
+"tests/**/*.py" = ["ARG", "D", "S105"]
 "tests/sources/*.py" = ["ASYNC240"]
-"agskillmanager-skills/**/scripts/*.py" = ["ARG", "D", "T201"]
-"agskillmanager-skills/**/assets/*.py" = ["ARG", "D", "T201"]
-"agskillmanager-skills/**/evals/files/**/*.py" = ["ARG", "D", "T201"]
-# Generators receive the caller's input under the conventional runnable name.
-"src/skill_manager/api.py" = ["A002"]
+"agskillmanager-skills/**/scripts/*.py" = ["D", "T201"]
+"agskillmanager-skills/**/assets/*.py" = ["D", "T201"]
 
 [tool.ruff.format]
 docstring-code-format = true

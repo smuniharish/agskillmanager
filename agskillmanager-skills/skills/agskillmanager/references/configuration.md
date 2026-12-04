@@ -16,7 +16,9 @@ restart. Approval evidence lives in the FeedbackManager store and is bound to th
 Skill's ID, revision and content digest. With the default in-memory store,
 approvals cannot be verified after a restart and agent ACTIVE Skills are reloaded
 as PENDING_APPROVAL. Configure a persistent feedback store for restart-safe approvals.
-REJECTED documents are kept on load so rejection history is never lost.
+A loaded REJECTED document is kept only when its rejection event verifies; with a
+missing or unreadable event it is reported in `source_errors` unless
+`retain_unverified_rejections=True` keeps it for audit.
 
 AGXAI evidence is mandatory for every governed operation. `xai_runtime` must use
 `FailureMode.STRICT` or `FAIL_CLOSED` with at least one `XAIPlugin`; otherwise

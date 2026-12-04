@@ -3,6 +3,8 @@
 - Missing discovery: inspect lifecycle, filters and `source_errors`.
 - Agent Skill back in PENDING_APPROVAL after restart: configure a persistent
   FeedbackManager store; in-memory approval evidence is lost on restart.
+- REJECTED document ignored on load: its rejection event is not in the feedback
+  store; use a persistent store or set `retain_unverified_rejections=True`.
 - Document ignored on load: duplicate YAML keys, secret-like keys, symlinks,
   oversized files and duplicate Skill IDs are reported in `source_errors`; the last
   good revision is kept.

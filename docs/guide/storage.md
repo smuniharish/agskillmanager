@@ -39,7 +39,10 @@ messages. Each document is parsed with a strict YAML loader (duplicate keys are
 rejected at any depth, as are credential-like keys), validated and governed.
 Unreadable or invalid documents keep their last good revision and are reported in
 `manager.source_errors` (a read-only mapping keyed `"source_id:locator"`); healthy
-documents remain available. `REJECTED` documents are always kept.
+documents remain available. A loaded `REJECTED` document is kept only when its
+rejection event verifies in the feedback store; with a missing or unreadable event
+it is excluded unless `SkillManagerConfig.retain_unverified_rejections=True`
+(see [governance](governance.md)).
 
 ## Source limits
 
