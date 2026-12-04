@@ -40,6 +40,10 @@ class SkillSourceError(SkillManagerError):
     """A Skill source failed to load, persist, or delete a Skill."""
 
 
+class SkillSourceLimitError(SkillSourceError):
+    """A write was refused, without changing the source, because it exceeds a source limit."""
+
+
 class SkillDiscoveryError(SkillManagerError):
     """Discovery or ranking failed."""
 

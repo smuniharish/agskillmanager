@@ -210,7 +210,7 @@ async def test_an_idempotency_key_cannot_approve_another_skill(manager: SkillMan
     first = await register(manager, agent_skill("first"))
     second = await register(manager, agent_skill("second"))
     await manager.approve_skill(ApproveSkillRequest(skill_id=first.skill_id, idempotency_key="k"))
-    with pytest.raises(SkillApprovalError, match="another feedback event"):
+    with pytest.raises(SkillApprovalError, match="another or a closed feedback event"):
         await manager.approve_skill(
             ApproveSkillRequest(skill_id=second.skill_id, idempotency_key="k")
         )

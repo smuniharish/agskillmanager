@@ -30,11 +30,13 @@ from skill_manager import (
     InMemorySkillRegistry,
     ResolveDependenciesRequest,
     RetrievalLoomDiscoveryProvider,
+    SaveSkillDocumentRequest,
     Skill,
     SkillDependency,
     SkillMetadata,
     SkillQuery,
     SkillRef,
+    dump_skill_yaml,
     resolve_dependencies,
 )
 
@@ -139,7 +141,11 @@ async def run(size: int, warmup: int, iterations: int, workdir: Path) -> dict[st
         )
         start = time.perf_counter()
         for skill in skills:
-            await source.save(skill)
+            await source.save(
+                SaveSkillDocumentRequest(
+                    skill_id=skill.skill_id, document=dump_skill_yaml(skill), expected=None
+                )
+            )
         elapsed = round((time.perf_counter() - start) * 1000, 3)
         results["filesystem_save_all_once"] = {
             "iterations": 1,

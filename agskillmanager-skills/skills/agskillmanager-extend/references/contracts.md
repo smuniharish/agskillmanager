@@ -4,15 +4,26 @@ Sources expose a validated `source_id` and return a `SkillSourceSnapshot` from
 `load()`: `documents` maps stable locators to YAML text and `errors` maps the
 locators of unreadable documents to sanitized messages. Report per-document
 failures in `errors` instead of failing the whole load, so the manager keeps the
-last good revision of those Skills. `save(skill)` stores one document per Skill ID
-and replaces it atomically and idempotently; `delete(SkillRef)` ignores unknown
-IDs. Apply `SkillSourceContract` to each backend.
+last good revision of those Skills. `read(SkillRef)` returns one stored document
+from storage, not a cache.
 
-The manager writes the source first and then the registry. If the registry write
-fails it restores or deletes the source document; if that compensation also fails
-it raises `SkillRollbackError`. Sources are not compare-and-swap, so concurrent
-cross-process writes of the same Skill ID can make a source diverge until the next
-refresh.
+`save(SaveSkillDocumentRequest)` and `delete(DeleteSkillDocumentRequest)` are
+conditional. Under a lock or transaction shared by every writer, including other
+processes, read the stored document and call
+`request.plan(StoredSkillDocument(content=stored))`: it returns False when the
+request is already applied (a no-op retry), raises `SkillConflictError` when the
+stored document is not `request.expected`, and returns True when the write must
+happen. Before adding a document, call `SourceLimits.check_size(request)` and
+`check_capacity(SourceCapacityCheck(...))` with the count read under the same
+lock; rewriting an existing document is allowed when the source is full. A write
+that raises must leave the document unchanged or exactly the requested result.
+Apply `SkillSourceContract` (its `make_source(limits)` receives `SourceLimits`) to
+each backend.
+
+The manager registers and removes by writing the source and then the registry, and
+decides by compare-and-swapping the registry and then writing the source. A failure
+restores the exact previous state; if that compensation also fails it raises
+`SkillRollbackError`. Error messages of custom components are withheld from callers.
 
 Registries must enforce immutable content, reject stale writes, permit idempotent
 rewrites, maintain one active revision per name/version, expose a side-effect-free

@@ -7,6 +7,11 @@
 | Document ignored on load | `source_errors` reports duplicate YAML keys, secret-like keys, symlinks, oversized files and duplicate Skill IDs; the last good revision is kept |
 | Agent becomes pending on reload | Approval evidence is not verifiable: use a persistent feedback store containing the resolved approval |
 | `SkillRollbackError` | A failed write could not be compensated; inspect `exceptions[0]`, fix the backend and `refresh(RefreshRequest())` |
+| `SkillConflictError` "changed concurrently" / "outside this manager" | Another manager or program changed the document; `refresh(RefreshRequest())` and retry |
+| `SkillSourceLimitError` | The document is larger than `max_document_bytes`, or the source holds `max_documents` documents |
+| `REJECTED` document ignored on load | Its rejection evidence is not in the feedback store; use a persistent store or set `retain_unverified_rejections=True` |
+| Message "raised by an injected component" | The original error is in `__cause__`; inspect it in secure diagnostics |
+| Approval or rejection failed part-way | Retry the same request; it resumes the same feedback event |
 | `SkillManagerClosedError` | The manager was closed; create a new one |
 | `SkillDependencyError` on a large catalog | Resolution exceeded `dependency_max_steps`; raise it or simplify constraints |
 | `TypeError` about a missing argument | Every operation now takes one request object, for example `list_skills(SkillQuery())` |

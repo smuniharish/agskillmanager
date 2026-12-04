@@ -36,6 +36,7 @@ from skill_manager.errors import (
     SkillRejectionError,
     SkillRollbackError,
     SkillSourceError,
+    SkillSourceLimitError,
     SkillValidationError,
 )
 from skill_manager.generation import SkillFeedback, SkillGenerationRequest, SkillGenerator
@@ -80,10 +81,15 @@ from skill_manager.requests import (
 )
 from skill_manager.resolution import resolve_dependencies
 from skill_manager.sources import (
+    DeleteSkillDocumentRequest,
     FilesystemSkillSource,
     FilesystemSkillSourceConfig,
+    SaveSkillDocumentRequest,
     SkillSource,
     SkillSourceSnapshot,
+    SourceCapacityCheck,
+    SourceLimits,
+    StoredSkillDocument,
 )
 from skill_manager.validation import (
     SkillValidator,
@@ -98,6 +104,7 @@ __all__ = [
     "ApproveSkillRequest",
     "BuildBundleRequest",
     "CapabilityResolutionError",
+    "DeleteSkillDocumentRequest",
     "DiscoverSkillsRequest",
     "DiscoveryProvider",
     "FilesystemSkillSource",
@@ -115,6 +122,7 @@ __all__ = [
     "ResolveDependenciesRequest",
     "RetrievalLoomDiscoveryConfig",
     "RetrievalLoomDiscoveryProvider",
+    "SaveSkillDocumentRequest",
     "ScheduleRefreshRequest",
     "Skill",
     "SkillApprovalError",
@@ -158,10 +166,14 @@ __all__ = [
     "SkillRollbackError",
     "SkillSource",
     "SkillSourceError",
+    "SkillSourceLimitError",
     "SkillSourceSnapshot",
     "SkillValidationError",
     "SkillValidator",
     "SkillYamlDocument",
+    "SourceCapacityCheck",
+    "SourceLimits",
+    "StoredSkillDocument",
     "__version__",
     "dump_skill_yaml",
     "parse_skill_yaml",

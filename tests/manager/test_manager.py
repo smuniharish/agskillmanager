@@ -30,6 +30,7 @@ from skill_manager import (
     ScheduleRefreshRequest,
     Skill,
     SkillBundleError,
+    SkillCapability,
     SkillConflictError,
     SkillCreationDisabledError,
     SkillDependency,
@@ -42,10 +43,12 @@ from skill_manager import (
     SkillManager,
     SkillManagerConfig,
     SkillManagerSetup,
+    SkillMetadata,
     SkillNotFoundError,
     SkillObservabilityEvent,
     SkillOrigin,
     SkillQuery,
+    SkillReference,
     SkillSourceError,
     SkillSourceSnapshot,
     SkillValidationError,
@@ -329,6 +332,50 @@ async def test_generator_output_is_validated(manager: SkillManager) -> None:
         )
 
 
+def _forge(**changes: Any) -> Skill:
+    skill = make_skill()
+    return Skill.model_construct(**{**dict(skill), **changes})
+
+
+@pytest.mark.parametrize(
+    "forged",
+    [
+        lambda skill: _forge(
+            metadata=SkillMetadata.model_construct(
+                name="Bad Name", version="1.0.0", description="x", tags=()
+            )
+        ),
+        lambda skill: _forge(
+            metadata=skill.metadata.model_construct(**{**dict(skill.metadata), "tags": (" x",)})
+        ),
+        lambda skill: _forge(resources=(SkillReference.model_construct(name="r", path="../x"),)),
+        lambda skill: _forge(capabilities=(SkillCapability.model_construct(name="a b"),)),
+        lambda skill: _forge(
+            dependencies=(SkillDependency.model_construct(name="dep", version="nonsense"),)
+        ),
+        lambda skill: _forge(instructions=()),
+    ],
+)
+async def test_forged_generator_output_is_revalidated_deeply(
+    forged: Callable[[Skill], Any],
+) -> None:
+    config = SkillManagerConfig(require_human_approval=True)
+    candidate = forged(make_skill())
+    async with SkillManager(SkillManagerSetup(config=config)) as manager:
+        with pytest.raises(SkillGenerationError, match="generated Skill is invalid"):
+            await manager.generate_skill(
+                GenerateSkillRequest(generator=StaticGenerator(candidate), input="x")
+            )
+        assert await manager.list_skills(SkillQuery()) == ()
+
+
+def test_replace_revalidates_nested_models() -> None:
+    skill = make_skill()
+    forged = SkillCapability.model_construct(name="a b")
+    with pytest.raises(ValidationError):
+        skill.replace(capabilities=(forged,))
+
+
 async def test_remove_skill(
     manager: SkillManager, source: MemorySource, sink: RecordingSink
 ) -> None:
@@ -510,12 +557,14 @@ async def test_healthy_sources_are_committed_when_another_fails() -> None:
     healthy, broken = MemorySource("healthy"), MemorySource("broken")
     skill = make_skill()
     healthy.put(skill)
-    broken.script.always["load"] = SkillSourceError("unavailable")
+    secret = "postgresql://admin:hunter2@db/skills"
+    broken.script.always["load"] = SkillSourceError(f"cannot reach {secret}")
     async with SkillManager(SkillManagerSetup(sources=(healthy, broken))) as manager:
         with pytest.raises(SkillSourceError, match="healthy sources were retained: broken"):
             await refresh(manager)
         assert await manager.load(load(skill.skill_id)) == skill
-        assert manager.source_errors == {"broken": "unavailable"}
+        # A custom source's message is untrusted, so only its error type is reported.
+        assert manager.source_errors == {"broken": "SkillSourceError"}
 
 
 class EventSink(RecordingSink):

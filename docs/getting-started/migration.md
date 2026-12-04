@@ -34,12 +34,14 @@ read-only mapping and `observability_errors` is a `tuple[str, ...]` of
 
 | ABC | 3.0 signature |
 |---|---|
-| `SkillSource` | `load() -> SkillSourceSnapshot(documents=..., errors=...)`, `save(skill)`, `delete(SkillRef)` |
+| `SkillSource` | `load() -> SkillSourceSnapshot(documents=..., errors=...)`, `read(SkillRef)`, conditional `save(SaveSkillDocumentRequest)` and `delete(DeleteSkillDocumentRequest)` (see [custom backends](../guide/storage.md#custom-backends)) |
 | `SkillRegistry` | `put(skill)`, `check_put(skill)`, `get(SkillRef)`, `by_name(SkillLookup)`, `all(SkillQuery)` ordered by ID, compare-and-swap `remove(skill)` and `replace_lifecycle(LifecycleTransition(previous=..., current=...))` |
 | `DiscoveryProvider` | `index(IndexSkillsRequest(skills=...))`, `discover(DiscoverSkillsRequest)` |
 | `FilesystemSkillSource` | `FilesystemSkillSource(FilesystemSkillSourceConfig(root=..., source_id=..., max_document_bytes=..., max_documents=...))` |
 
-New exports: `SkillManagerClosedError`, `SkillRollbackError`,
+New exports: `SkillManagerClosedError`, `SkillRollbackError`, `SkillSourceLimitError`,
+`SaveSkillDocumentRequest`, `DeleteSkillDocumentRequest`, `StoredSkillDocument`,
+`SourceLimits`, `SourceCapacityCheck`,
 `IndexSkillsRequest`, `LifecycleTransition`, `RemoveSkillRequest`, `SkillRef` and
 `SkillSourceSnapshot`. Run `SkillSourceContract` / `SkillRegistryContract` from
 `skill_manager.testing` against custom backends.
@@ -51,12 +53,18 @@ New exports: `SkillManagerClosedError`, `SkillRollbackError`,
   changed content is rejected and the agent Skill is demoted to `PENDING_APPROVAL`
   on load. With the default in-memory feedback store, agent approvals cannot be
   verified after a restart; configure a persistent store.
-- `REJECTED` documents are kept on load.
+- `REJECTED` documents are kept on load only with verified rejection evidence;
+  `retain_unverified_rejections=True` keeps those whose event is missing from the
+  feedback store.
 - `generate_skill(parent_skill_id=...)` requires a `REJECTED` parent; the result
   gets a new `skill_id`, `revision = parent.revision + 1` and is never auto-approved.
 - Failed mutations compensate; if compensation fails, `SkillRollbackError` (an
   `ExceptionGroup`, `exceptions[0]` = original error) is raised.
 - Cancelled mutations run to completion before `CancelledError` is re-raised.
+- Concurrent writers get `SkillConflictError` instead of overwriting newer work;
+  writes beyond a source limit raise `SkillSourceLimitError`.
+- Messages of errors raised by custom components are withheld from callers; read
+  `__cause__` for diagnostics.
 - After `aclose()` every operation raises `SkillManagerClosedError`; `aclose()` is
   idempotent and aggregates cleanup failures in an `ExceptionGroup`. The manager
   now also closes its default discovery provider and registry.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Self
 
 from pydantic import BaseModel, ConfigDict, Field, InstanceOf, StrictStr, model_validator
@@ -27,6 +28,8 @@ from skill_manager.errors import SkillDiscoveryError
 from skill_manager.models import Skill, SkillLifecycleState
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from retrievalloom import FilterExpression, IngestReport
 
     from skill_manager.requests import (
@@ -182,7 +185,12 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
         self._skills: dict[str, Skill] = {}
         self._lock = asyncio.Lock()
         self._init_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
         self._initialized = False
+        self._active = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._closing = False
         self._closed = False
 
     @property
@@ -200,14 +208,24 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
         """Return the RetrievalLoom scope that holds the Skill documents."""
         return self._config.scope
 
-    async def _ready(self) -> None:
-        if self._closed:
+    @asynccontextmanager
+    async def _operation(self) -> AsyncGenerator[None]:
+        """Track a running operation, so `aclose` never closes the engine under it."""
+        if self._closing:
             raise SkillDiscoveryError("the discovery provider is closed")
+        self._active += 1
+        self._idle.clear()
+        try:
+            yield
+        finally:
+            self._active -= 1
+            if not self._active:
+                self._idle.set()
+
+    async def _ready(self) -> None:
         if self._initialized:
             return
         async with self._init_lock:
-            if self._closed:
-                raise SkillDiscoveryError("the discovery provider is closed")
             if not self._initialized:
                 try:
                     await self._engine.initialize()
@@ -225,7 +243,7 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
             if skill.lifecycle.state is SkillLifecycleState.ACTIVE
         }
         config = self._config
-        async with self._lock:
+        async with self._operation(), self._lock:
             await self._ready()
             changed = [
                 _document(skill)
@@ -259,8 +277,10 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
 
     async def discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
         """Return at most ``request.top_k`` active Skills in RetrievalLoom relevance order."""
-        if self._closed:
-            raise SkillDiscoveryError("the discovery provider is closed")
+        async with self._operation():
+            return await self._discover(request)
+
+    async def _discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
         skills = self._skills
         if not request.query:
             matches = sorted(
@@ -299,14 +319,28 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
     async def aclose(self) -> None:
         """Close the engine if the provider created it; closing again does nothing.
 
-        Waits for a running `index` first. Later operations raise `SkillDiscoveryError`.
+        New operations raise `SkillDiscoveryError` from the moment closing
+        starts; running `index` and `discover` calls finish first. An engine
+        passed in the config is never closed: its owner closes it.
+
+        Raises:
+            SkillDiscoveryError: If the owned engine fails to close; the
+                provider is closed regardless.
         """
-        async with self._lock, self._init_lock:
+        async with self._close_lock:
             if self._closed:
                 return
+            self._closing = True
+            await self._idle.wait()
             self._closed = True
-            if self._owns_engine:
+            if not self._owns_engine:
+                return
+            try:
                 await self._engine.close()
+            except Exception as error:
+                raise SkillDiscoveryError(
+                    f"RetrievalLoom engine failed to close: {type(error).__name__}"
+                ) from error
 
 
 __all__ = [

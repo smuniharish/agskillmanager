@@ -74,25 +74,45 @@ sequenceDiagram
     participant R as SkillRegistry
     participant S as SkillSource
     App->>M: approve_skill(ApproveSkillRequest)
-    M->>F: submit event (skill_id, revision, content_digest)
-    M->>F: acknowledge and mark handled
+    M->>F: resume the open identical event, or submit one (skill_id, revision, content_digest)
+    M->>F: acknowledge (if RECEIVED), mark handled (if not yet HANDLED)
     M->>R: replace_lifecycle(previous=PENDING, current=ACTIVE) (compare-and-swap)
-    M->>S: save(ACTIVE revision)
+    M->>S: save(ACTIVE document), conditional on the PENDING document
     alt source save fails
-        M->>R: restore PENDING revision
+        M->>R: swap back to PENDING
     end
     M->>F: resolve event
     alt resolving fails
-        M->>R: restore PENDING revision
+        M->>R: swap back to PENDING
         M->>S: restore PENDING document
     end
     M-->>App: ACTIVE Skill (approval_event_id set)
 ```
 
-Rejection follows the same steps and stores `governance.rejection_event_id`.
-These are compensating writes, not a distributed transaction: if a compensation
-step itself fails, the manager raises `SkillRollbackError` (see
-[operations](operations.md#failures-and-compensation)).
+Rejection follows the same steps, closes the event with `reject` and stores
+`governance.rejection_event_id`. These are compensating writes, not a distributed
+transaction: if a compensation step itself fails, the manager raises
+`SkillRollbackError` (see [operations](operations.md#failures-and-compensation)).
+
+## Retries and partial failures
+
+Every step of a decision is resumable, so retrying the same request after any
+failure completes the decision exactly once and never records duplicate evidence:
+
+| Failed step | State left behind | What a retry does |
+|---|---|---|
+| Submit | Nothing, or an open `RECEIVED` event | Resumes the open event, or submits one |
+| Acknowledge / mark handled | Open `RECEIVED`, `ACKNOWLEDGED` or `HANDLED` event; Skill pending | Finishes the remaining lifecycle steps on the same event |
+| Registry or source write | Open `HANDLED` event; Skill pending (compensated) | Applies the decision with the same event |
+| Resolve / reject | Open `HANDLED` event; Skill pending again (compensated) | Applies and closes the same event |
+| Response lost after success | Closed event; Skill decided | With the same `idempotency_key`: returns the decided Skill |
+
+Without an `idempotency_key`, the manager resumes the newest open event for the
+same Skill revision, content digest, decision, reviewer and reason. With a key,
+feedback-manager deduplicates the submission by that key, and a key that belongs
+to an event of another Skill, revision or decision, or to a closed event, is
+refused. A retry with a *different* decision submits a new event. If the pending
+revision disappears for good, its open event is cancelled.
 
 ## Persistence and restarts
 
@@ -103,8 +123,17 @@ the feedback manager:
 - Approval evidence that cannot be verified is stripped.
 - With `require_human_approval=True`, an agent-generated `ACTIVE` Skill without
   verified approval is demoted to `PENDING_APPROVAL`.
-- `REJECTED` documents are kept as they are (fail-safe), so rejection history and
-  lineage are never lost.
+- `REJECTED` documents are kept only with verified rejection evidence: the
+  `rejection_event_id` must name a closed `REJECTED`, human feedback event of the
+  `rejection` category for the same Skill ID, revision and content digest, from the
+  recorded reviewer. Fabricated, mismatched or incomplete evidence is never kept;
+  the document is reported in `source_errors`.
+- When the event is missing from the feedback store, or the store cannot be read,
+  the trust policy `SkillManagerConfig.retain_unverified_rejections` decides:
+  `False` (the default) excludes the document; `True` keeps it (rejection history
+  survives a feedback store without the event, such as the in-memory default after
+  a restart) and emits a `skill.rejection.unverified` event with the reason
+  (`missing` or `unavailable`). Mismatched evidence is refused under both settings.
 
 The default `FeedbackManager` keeps events **in memory**. After a restart it cannot
 verify earlier approvals, so agent `ACTIVE` Skills return to review. Inject a

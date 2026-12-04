@@ -1,22 +1,35 @@
 from __future__ import annotations
 
+import asyncio
+import multiprocessing
 import os
 import stat
+import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from filelock import FileLock
 
 from skill_manager import (
+    DeleteSkillDocumentRequest,
     FilesystemSkillSource,
     FilesystemSkillSourceConfig,
+    SaveSkillDocumentRequest,
+    Skill,
+    SkillConflictError,
+    SkillManagerError,
     SkillRef,
     SkillSourceError,
     SkillYamlDocument,
+    SourceLimits,
     dump_skill_yaml,
     parse_skill_yaml,
 )
 from skill_manager import sources as sources_module
+from skill_manager.sources import LOCK_FILE
 from skill_manager.testing import SkillSourceContract
 from tests.helpers import make_skill
 
@@ -35,8 +48,8 @@ class TestFilesystemSkillSource(SkillSourceContract):
     def _root(self, tmp_path: Path) -> None:
         self.root = tmp_path / "skills"
 
-    async def make_source(self) -> SkillSource:
-        return filesystem(self.root)
+    async def make_source(self, limits: SourceLimits) -> SkillSource:
+        return filesystem(self.root, **limits.model_dump())
 
 
 async def test_missing_root_loads_nothing_and_root_is_resolved(tmp_path: Path) -> None:
@@ -163,6 +176,18 @@ async def test_real_symbolic_links_are_rejected(tmp_path: Path) -> None:
     assert (await source.load()).errors == {"link.yaml": "symbolic links are not allowed"}
 
 
+def save(skill: Skill, expected: Skill | None = None) -> SaveSkillDocumentRequest:
+    return SaveSkillDocumentRequest(
+        skill_id=skill.skill_id,
+        document=dump_skill_yaml(skill),
+        expected=None if expected is None else dump_skill_yaml(expected),
+    )
+
+
+def delete(skill: Skill) -> DeleteSkillDocumentRequest:
+    return DeleteSkillDocumentRequest(skill_id=skill.skill_id, expected=dump_skill_yaml(skill))
+
+
 async def test_skill_ids_are_cached_by_file_signature(tmp_path: Path) -> None:
     skill = make_skill()
     path = tmp_path / "custom.yaml"
@@ -172,47 +197,102 @@ async def test_skill_ids_are_cached_by_file_signature(tmp_path: Path) -> None:
     assert (await source.load()).documents == {"custom.yaml": dump_skill_yaml(skill)}
     path.write_text("a: [\n", encoding="utf-8", newline="")
     assert (await source.load()).documents == {"custom.yaml": "a: [\n"}
-    await source.save(skill)
+    await source.save(save(skill))
     assert sorted(item.name for item in tmp_path.iterdir()) == [
+        LOCK_FILE,
         "custom.yaml",
         f"{skill.skill_id}.yaml",
     ]
 
 
-async def test_save_rewrites_in_place_atomically_and_delete_takes_a_ref(tmp_path: Path) -> None:
+async def test_save_rewrites_in_place_atomically_and_delete_is_conditional(
+    tmp_path: Path,
+) -> None:
     skill = make_skill()
     (tmp_path / "custom.yaml").write_text(dump_skill_yaml(skill), encoding="utf-8", newline="")
     source = filesystem(tmp_path)
     await source.load()
     changed = skill.replace(revision=2, instructions=("Changed.",))
-    await source.save(changed)
-    assert [item.name for item in tmp_path.iterdir()] == ["custom.yaml"]
+    await source.save(save(changed, skill))
+    assert sorted(item.name for item in tmp_path.iterdir()) == [LOCK_FILE, "custom.yaml"]
     assert (tmp_path / "custom.yaml").read_text(encoding="utf-8") == dump_skill_yaml(changed)
-    await source.delete(SkillRef(skill_id=skill.skill_id))
-    assert list(tmp_path.iterdir()) == []
-    await source.delete(SkillRef(skill_id=skill.skill_id))
+    with pytest.raises(SkillConflictError, match="changed concurrently"):
+        await source.delete(delete(skill))
+    await source.delete(delete(changed))
+    await source.delete(delete(changed))
+    assert [item.name for item in tmp_path.iterdir()] == [LOCK_FILE]
     other = make_skill("other")
-    await source.save(other)
-    assert [item.name for item in tmp_path.iterdir()] == [f"{other.skill_id}.yaml"]
+    await source.save(save(other))
+    assert await source.read(SkillRef(skill_id=other.skill_id)) == dump_skill_yaml(other)
+    assert sorted(item.name for item in tmp_path.iterdir()) == [
+        LOCK_FILE,
+        f"{other.skill_id}.yaml",
+    ]
 
 
-async def test_failed_save_keeps_the_previous_document(
+async def test_a_document_created_by_another_process_is_found(tmp_path: Path) -> None:
+    skill = make_skill()
+    first, second = filesystem(tmp_path), filesystem(tmp_path)
+    assert await first.read(SkillRef(skill_id=skill.skill_id)) is None
+    await first.load()
+    await second.save(save(skill))
+    with pytest.raises(SkillConflictError):
+        await first.save(save(skill.replace(revision=2, instructions=("Stale.",))))
+    assert await first.read(SkillRef(skill_id=skill.skill_id)) == dump_skill_yaml(skill)
+
+
+async def test_documents_that_are_not_utf8_are_refused(tmp_path: Path) -> None:
+    skill = make_skill()
+    (tmp_path / f"{skill.skill_id}.yaml").write_bytes(b"name: \xff\xfe")
+    with pytest.raises(SkillSourceError, match="not valid UTF-8"):
+        await filesystem(tmp_path).save(save(skill))
+
+
+async def test_failed_write_before_rename_keeps_the_previous_document(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     skill = make_skill()
     source = filesystem(tmp_path)
-    await source.save(skill)
+    await source.save(save(skill))
 
     def broken_fsync(descriptor: int) -> None:
         raise OSError(5, "disk failure")
 
     monkeypatch.setattr(os, "fsync", broken_fsync)
     with pytest.raises(SkillSourceError, match=r"cannot persist .*OSError"):
-        await source.save(skill.replace(revision=2, instructions=("Changed.",)))
-    assert [item.name for item in tmp_path.iterdir()] == [f"{skill.skill_id}.yaml"]
+        await source.save(save(skill.replace(revision=2, instructions=("Changed.",)), skill))
+    assert sorted(item.name for item in tmp_path.iterdir()) == [
+        LOCK_FILE,
+        f"{skill.skill_id}.yaml",
+    ]
     assert (tmp_path / f"{skill.skill_id}.yaml").read_text(encoding="utf-8") == dump_skill_yaml(
         skill
     )
+
+
+async def test_failed_directory_sync_leaves_exactly_the_requested_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill = make_skill()
+    changed = skill.replace(revision=2, instructions=("Changed.",))
+    source = filesystem(tmp_path)
+    await source.save(save(skill))
+
+    def broken_sync(directory: Path) -> None:
+        raise OSError(5, "disk failure")
+
+    monkeypatch.setattr(sources_module, "_sync_directory", broken_sync)
+    with pytest.raises(SkillSourceError, match=r"cannot persist .*OSError"):
+        await source.save(save(changed, skill))
+    ref = SkillRef(skill_id=skill.skill_id)
+    assert await source.read(ref) == dump_skill_yaml(changed)
+    # The write is visible, so restoring it is the caller's conditional save.
+    monkeypatch.undo()
+    await source.save(save(skill, changed))
+    monkeypatch.setattr(sources_module, "_sync_directory", broken_sync)
+    with pytest.raises(SkillSourceError, match=r"cannot delete .*OSError"):
+        await source.delete(delete(skill))
+    assert await source.read(ref) is None
 
 
 async def test_link_destinations_and_delete_failures(
@@ -220,19 +300,91 @@ async def test_link_destinations_and_delete_failures(
 ) -> None:
     skill = make_skill()
     source = filesystem(tmp_path)
-    await source.save(skill)
+    await source.save(save(skill))
 
     def unlink(self: Path, missing_ok: bool = False) -> None:
         raise PermissionError(13, "denied")
 
     monkeypatch.setattr(Path, "unlink", unlink)
     with pytest.raises(SkillSourceError, match=r"cannot delete .*PermissionError"):
-        await source.delete(SkillRef(skill_id=skill.skill_id))
+        await source.delete(delete(skill))
+    changed = skill.replace(revision=2, instructions=("Changed.",))
     monkeypatch.setattr(Path, "is_symlink", lambda self: True)
     with pytest.raises(SkillSourceError, match="symbolic links"):
-        await source.save(skill)
+        await source.save(save(changed, skill))
     with pytest.raises(SkillSourceError, match="symbolic links"):
-        await source.delete(SkillRef(skill_id=skill.skill_id))
+        await source.delete(delete(skill))
+    assert await source.read(SkillRef(skill_id=skill.skill_id)) == dump_skill_yaml(skill)
+
+
+async def test_writes_wait_for_the_directory_lock(tmp_path: Path) -> None:
+    source = filesystem(tmp_path)
+    blocked = FilesystemSkillSource(FilesystemSkillSourceConfig(root=tmp_path, lock_timeout=0.05))
+    await source.save(save(make_skill()))
+    with (
+        FileLock(tmp_path / LOCK_FILE),
+        pytest.raises(SkillSourceError, match=r"lock was not acquired within 0\.05s"),
+    ):
+        await blocked.save(save(make_skill("other")))
+    assert len((await source.load()).documents) == 1
+
+
+async def test_reads_of_a_missing_root_create_nothing(tmp_path: Path) -> None:
+    source = filesystem(tmp_path / "absent")
+    skill = make_skill()
+    assert await source.read(SkillRef(skill_id=skill.skill_id)) is None
+    await source.delete(delete(skill))
+    assert not (tmp_path / "absent").exists()
+
+
+def _race(root: str, document: str, expected: str | None, skill_id: str, limit: int) -> str:
+    source = FilesystemSkillSource(
+        FilesystemSkillSourceConfig(root=Path(root), max_documents=limit)
+    )
+    request = SaveSkillDocumentRequest(skill_id=skill_id, document=document, expected=expected)
+    try:
+        asyncio.run(source.save(request))
+    except SkillManagerError as error:
+        return type(error).__name__
+    return "saved"
+
+
+@pytest.fixture
+def plain_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep spawned workers from re-running a ``__main__`` another test left behind."""
+    monkeypatch.setitem(sys.modules, "__main__", ModuleType("__main__"))
+
+
+def _in_processes(*calls: tuple[Any, ...]) -> list[str]:
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=len(calls), mp_context=context) as pool:
+        return list(pool.map(_race, *zip(*calls, strict=True)))
+
+
+@pytest.mark.usefixtures("plain_main")
+async def test_processes_sharing_a_directory_have_one_winner(tmp_path: Path) -> None:
+    base = make_skill()
+    await filesystem(tmp_path).save(save(base))
+    expected = dump_skill_yaml(base)
+    updates = [base.replace(revision=2, instructions=(f"Process {i}.",)) for i in range(4)]
+    outcomes = await asyncio.to_thread(
+        _in_processes,
+        *((str(tmp_path), dump_skill_yaml(u), expected, base.skill_id, 10) for u in updates),
+    )
+    assert sorted(outcomes) == ["SkillConflictError"] * 3 + ["saved"]
+    stored = await filesystem(tmp_path).read(SkillRef(skill_id=base.skill_id))
+    assert stored == dump_skill_yaml(updates[outcomes.index("saved")])
+
+
+@pytest.mark.usefixtures("plain_main")
+async def test_processes_creating_documents_respect_capacity(tmp_path: Path) -> None:
+    skills = [make_skill(f"skill-{index}") for index in range(4)]
+    outcomes = await asyncio.to_thread(
+        _in_processes,
+        *((str(tmp_path), dump_skill_yaml(s), None, s.skill_id, 2) for s in skills),
+    )
+    assert sorted(outcomes) == ["SkillSourceLimitError"] * 2 + ["saved"] * 2
+    assert len((await filesystem(tmp_path).load()).documents) == 2
 
 
 def test_directories_are_synced_on_posix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

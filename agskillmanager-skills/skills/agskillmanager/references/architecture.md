@@ -5,9 +5,10 @@ errors). The manager parses them with a strict YAML loader, validates them into 
 registry, indexes discovery, governs lifecycle and returns bundles. Frameworks
 execute the instructions. Sources, registries and framework clients remain independent.
 
-Writes go to the source first, then to the registry. A failed registry write
-restores or deletes the source document; if that compensation fails the manager
-raises `SkillRollbackError`. Mutations are serialized by one in-process lock and
+Registration and removal write the source, then the registry; approval and
+rejection compare-and-swap the registry, then write the source. Every source write
+is conditional on the expected document. A failure restores the exact previous
+state; if that compensation fails the manager raises `SkillRollbackError`. Mutations are serialized by one in-process lock and
 run to completion even when the caller is cancelled; `CancelledError` is
 re-raised afterwards.
 
@@ -15,7 +16,7 @@ Injected resources remain caller-owned. `aclose()` stops the scheduler, waits fo
 in-flight operations and closes only the defaults the manager created (discovery,
 feedback manager, registry). Later calls raise `SkillManagerClosedError`.
 
-Keep a single manager for a catalog's in-process writes. Across processes the
-registry uses compare-and-swap (use the PostgreSQL registry), but sources are
-written first, so concurrent cross-process writes of the same Skill ID can make a
-source diverge until the next refresh.
+Managers in several processes may share a catalog: sources write under a lock
+shared by every process and registries use compare-and-swap (use the PostgreSQL
+registry across hosts), so a stale manager gets `SkillConflictError`; refresh and
+retry.

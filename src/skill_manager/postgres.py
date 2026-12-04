@@ -23,8 +23,17 @@ from skill_manager._types import SourceId, version_key
 from skill_manager.errors import SkillConflictError, SkillNotFoundError, SkillSourceError
 from skill_manager.models import Skill, SkillLifecycleState
 from skill_manager.registry import SkillRegistry, _check_write, _latest
-from skill_manager.sources import DEFAULT_MAX_DOCUMENTS, SkillSource, SkillSourceSnapshot
-from skill_manager.validation import dump_skill_yaml
+from skill_manager.sources import (
+    DEFAULT_MAX_DOCUMENT_BYTES,
+    DEFAULT_MAX_DOCUMENTS,
+    DeleteSkillDocumentRequest,
+    SaveSkillDocumentRequest,
+    SkillSource,
+    SkillSourceSnapshot,
+    SourceCapacityCheck,
+    SourceLimits,
+    StoredSkillDocument,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -67,14 +76,14 @@ class PostgresSkillSourceConfig(_PoolConfig):
         source_id: Stable identifier for this source.
         table: Plain SQL table name; created by `ensure_schema`.
         owns_pool: Close ``pool`` in `aclose`.
-        max_document_bytes: Largest document returned; larger ones are
-            reported as errors without being transferred.
+        max_document_bytes: Largest document read or written; larger stored
+            ones are reported as errors without being transferred.
         max_documents: Most documents this source may hold.
     """
 
     source_id: SourceId = "postgres"
     table: _TableName = "skill_manager_documents"
-    max_document_bytes: int = Field(default=1_000_000, ge=1)
+    max_document_bytes: int = Field(default=DEFAULT_MAX_DOCUMENT_BYTES, ge=1)
     max_documents: int = Field(default=DEFAULT_MAX_DOCUMENTS, ge=1)
 
 
@@ -92,7 +101,9 @@ class PostgresSkillRegistryConfig(_PoolConfig):
 
 @asynccontextmanager
 async def _borrow(
-    pool: AsyncConnectionPool[Any], message: str
+    pool: AsyncConnectionPool[Any],
+    message: str,
+    conflict: str = "a concurrent write created the same document",
 ) -> AsyncGenerator[AsyncConnection[Any]]:
     """Borrow a pooled connection, translating database errors into Skill errors.
 
@@ -103,7 +114,7 @@ async def _borrow(
         async with pool.connection() as connection:
             yield connection
     except _psycopg.errors.UniqueViolation as error:
-        raise SkillConflictError("a concurrent write created a second active revision") from error
+        raise SkillConflictError(conflict) from error
     except _psycopg.Error as error:
         raise SkillSourceError(f"{message}: {type(error).__name__}") from error
 
@@ -129,6 +140,12 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
     """Store Skill YAML documents in one PostgreSQL table, keyed by source and Skill ID.
 
     Several sources can share a table under different ``source_id`` values.
+    Every save and delete runs in one transaction holding a per-source
+    advisory lock: the stored document is compared with the expected one, the
+    document count is checked before an insert, and the change commits
+    all-or-nothing. Writers in any process therefore never overwrite a
+    document they did not read, and never exceed ``max_documents``. Size
+    limits are checked before the transaction starts.
 
     Args:
         config: The pool, source identifier, table and limits.
@@ -139,8 +156,9 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
         self._source_id = config.source_id
         self._table_name = config.table
         self._table = _sql.Identifier(config.table)
-        self._max_bytes = config.max_document_bytes
-        self._max_documents = config.max_documents
+        self._limits = SourceLimits(
+            max_documents=config.max_documents, max_document_bytes=config.max_document_bytes
+        )
 
     @property
     def source_id(self) -> str:
@@ -170,37 +188,97 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
         rows = await self._execute(
             "SELECT skill_id, CASE WHEN octet_length(document) <= %s THEN document END"
             " FROM {table} WHERE source_id = %s ORDER BY skill_id LIMIT %s",
-            (self._max_bytes, self._source_id, self._max_documents + 1),
+            (self._limits.max_document_bytes, self._source_id, self._limits.max_documents + 1),
             f"cannot load PostgreSQL Skill source {self._source_id!r}",
             fetch=True,
         )
-        if len(rows) > self._max_documents:
+        if len(rows) > self._limits.max_documents:
             raise SkillSourceError(
-                f"Skill source {self._source_id!r} holds more than {self._max_documents} documents"
+                f"Skill source {self._source_id!r} holds more than"
+                f" {self._limits.max_documents} documents"
             )
-        too_large = f"exceeds the {self._max_bytes}-byte document limit"
+        too_large = f"exceeds the {self._limits.max_document_bytes}-byte document limit"
         return SkillSourceSnapshot(
             documents={key: document for key, document in rows if document is not None},
             errors={key: too_large for key, document in rows if document is None},
         )
 
-    async def save(self, skill: Skill) -> None:
-        """Insert or replace the document of ``skill``."""
-        await self._execute(
-            "INSERT INTO {table} (source_id, skill_id, document) VALUES (%s, %s, %s)"
-            " ON CONFLICT (source_id, skill_id)"
-            " DO UPDATE SET document = EXCLUDED.document, updated_at = now()",
-            (self._source_id, skill.skill_id, dump_skill_yaml(skill)),
-            f"cannot persist Skill {skill.skill_id!r}",
+    async def read(self, ref: SkillRef) -> str | None:
+        """Return the document of ``ref.skill_id``, or None if there is none."""
+        rows = await self._execute(
+            "SELECT CASE WHEN octet_length(document) <= %s THEN document END"
+            " FROM {table} WHERE source_id = %s AND skill_id = %s",
+            (self._limits.max_document_bytes, self._source_id, ref.skill_id),
+            f"cannot read Skill {ref.skill_id!r}",
+            fetch=True,
         )
+        if not rows:
+            return None
+        if rows[0][0] is None:
+            raise SkillSourceError(
+                f"Skill {ref.skill_id!r} exceeds the"
+                f" {self._limits.max_document_bytes}-byte document limit"
+            )
+        return rows[0][0]
 
-    async def delete(self, ref: SkillRef) -> None:
-        """Delete the document of ``ref.skill_id``, if present."""
-        await self._execute(
-            "DELETE FROM {table} WHERE source_id = %s AND skill_id = %s",
-            (self._source_id, ref.skill_id),
-            f"cannot delete Skill {ref.skill_id!r}",
+    async def save(self, request: SaveSkillDocumentRequest) -> None:
+        """Insert or replace the document in one transaction if the stored one is expected."""
+        self._limits.check_size(request)
+        async with self._locked(f"cannot persist Skill {request.skill_id!r}") as connection:
+            current = await self._current(connection, request.skill_id)
+            if not request.plan(StoredSkillDocument(content=current)):
+                return
+            if current is None:
+                cursor = await connection.execute(
+                    self._sql("SELECT count(*) FROM {table} WHERE source_id = %s"),
+                    (self._source_id,),
+                )
+                (stored,) = await cursor.fetchone() or (0,)
+                self._limits.check_capacity(
+                    SourceCapacityCheck(skill_id=request.skill_id, stored_documents=stored)
+                )
+                query = "INSERT INTO {table} (document, source_id, skill_id) VALUES (%s, %s, %s)"
+            else:
+                query = (
+                    "UPDATE {table} SET document = %s, updated_at = now()"
+                    " WHERE source_id = %s AND skill_id = %s"
+                )
+            await connection.execute(
+                self._sql(query), (request.document, self._source_id, request.skill_id)
+            )
+
+    async def delete(self, request: DeleteSkillDocumentRequest) -> None:
+        """Delete the document in one transaction if it is the expected one."""
+        async with self._locked(f"cannot delete Skill {request.skill_id!r}") as connection:
+            current = await self._current(connection, request.skill_id)
+            if request.plan(StoredSkillDocument(content=current)):
+                await connection.execute(
+                    self._sql("DELETE FROM {table} WHERE source_id = %s AND skill_id = %s"),
+                    (self._source_id, request.skill_id),
+                )
+
+    @asynccontextmanager
+    async def _locked(self, message: str) -> AsyncGenerator[AsyncConnection[Any]]:
+        """Open a transaction holding this source's advisory lock.
+
+        Every writer of the source takes the same lock first, so writes and
+        the document count checked before an insert are serialized across
+        processes; the lock is released when the transaction ends.
+        """
+        async with _borrow(self._pool, message) as connection, connection.transaction():
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                (f"skill_manager:source:{self._table_name}:{self._source_id}",),
+            )
+            yield connection
+
+    async def _current(self, connection: AsyncConnection[Any], skill_id: str) -> str | None:
+        cursor = await connection.execute(
+            self._sql("SELECT document FROM {table} WHERE source_id = %s AND skill_id = %s"),
+            (self._source_id, skill_id),
         )
+        row = await cursor.fetchone()
+        return None if row is None else row[0]
 
     async def _execute(
         self, query: str, params: tuple[Any, ...], message: str, *, fetch: bool = False
@@ -415,7 +493,11 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
         )
 
     def _connection(self) -> AbstractAsyncContextManager[AsyncConnection[Any]]:
-        return _borrow(self._pool, "PostgreSQL Skill registry operation failed")
+        return _borrow(
+            self._pool,
+            "PostgreSQL Skill registry operation failed",
+            "a concurrent write created a second active revision",
+        )
 
 
 def _document(skill: Skill) -> Any:

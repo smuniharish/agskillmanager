@@ -37,16 +37,21 @@ class FrozenModel(BaseModel):
     """Base for frozen, extra-forbid domain models.
 
     Collections are tuples and mappings are `FrozenDict` values, so a validated
-    model cannot change after construction. Input values are never echoed in
-    validation errors.
+    model cannot change after construction. Instances are validated again
+    whenever they are passed into another model, so an instance built with
+    ``model_construct`` cannot smuggle invalid values past a trust boundary.
+    Input values are never echoed in validation errors.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", hide_input_in_errors=True, revalidate_instances="always"
+    )
 
     def replace(self, **changes: Any) -> Self:
         """Return a copy with ``changes`` applied and every validator run again.
 
-        Unlike ``model_copy(update=...)``, the result is always valid.
+        Unlike ``model_copy(update=...)``, the result, including every nested
+        model, is always valid.
 
         Raises:
             pydantic.ValidationError: If the changed model is invalid.
