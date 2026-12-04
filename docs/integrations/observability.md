@@ -15,7 +15,12 @@ Every event produces a zero-duration span and increments a counter
 
 Providers carry your sampling, resources, processors, readers and exporters.
 `sink.aclose()` flushes injected providers; `owns_providers=True` shuts them down.
-The manager never closes an injected sink.
+A provider passed as both tracer and meter provider is handled once, a flush that
+times out is a failure, and failures are raised (sanitized) as an `ExceptionGroup`
+after every provider was tried. Calling `aclose()` again retries only the
+providers that failed; concurrent calls share one attempt. Events emitted once
+`aclose()` has started are dropped. Global providers are never flushed or shut
+down. The manager never closes an injected sink.
 
 The [OTel example](../examples/index.md#service-backed-examples) exports to Grafana
 LGTM. Query Tempo for `service.name=agskillmanager-example` and Prometheus for
@@ -30,6 +35,34 @@ item and one decision linked to it, with the operation name as the selected
 action and the Skill's `skill_id`, `revision`, `content_digest` and lifecycle
 state (or counts, for discovery and bundles) as metadata. Instruction text,
 queries, reviewer reasons and source errors are never recorded.
+
+Source loading records the documents read before the catalog changes, then one
+outcome per source once it is reconciled: `outcome` (`loaded`, `partial` or
+`failed`, with the failure type), `document_count`, `accepted_count`,
+`retained_count` (unreadable documents whose last good revision is kept),
+`removed_count`, the rejections by reason (`unreadable_count`, `invalid_count`,
+`conflict_count`, `governance_count`, `failed_count`) and `catalog_digest`, a
+SHA-256 of the Skill IDs the source now provides. If an outcome cannot be
+recorded, the load is not marked done and the next operation reloads.
+
+### Evidence and decision pairs
+
+AGXAI has no transaction spanning the evidence and decision writes and no
+idempotency key, so a pair is not atomic. The manager makes it recoverable:
+
+- Both records carry the same `operation_key`, a digest of the operation, types,
+  summary and metadata. Attempts of one governed change share it, so an auditor
+  can link evidence to its decision, and orphaned evidence of a failed attempt to
+  the retry.
+- Within one run, the manager remembers the pairs it recorded. A retry in a
+  caller-owned run records nothing if the decision exists and only the decision
+  if the evidence exists, so retries never duplicate audit records there.
+- A failed or cancelled attempt in a manager-owned run finishes that run as
+  failed or cancelled; its evidence stays, marked by the run's outcome. Caller
+  runs are never finished by the manager.
+- If a plugin persists an artifact and then raises, AGXAI reports a failure and a
+  retry may persist it again; durable plugins needing exactly-once storage can
+  deduplicate by `operation_key`.
 
 ```mermaid
 sequenceDiagram

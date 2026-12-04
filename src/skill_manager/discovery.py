@@ -23,6 +23,7 @@ from retrievalloom import (
 )
 
 from skill_manager._lifecycle import Lifecycle
+from skill_manager._redaction import public
 from skill_manager._types import version_key
 from skill_manager.errors import SkillDiscoveryError
 from skill_manager.models import Skill, SkillLifecycleState
@@ -211,9 +212,10 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
                 except Exception as error:
                     raise SkillDiscoveryError(
                         f"RetrievalLoom engine failed to initialize: {type(error).__name__}"
-                    ) from error
+                    ) from None
                 self._initialized = True
 
+    @public
     async def index(self, request: IndexSkillsRequest) -> None:
         """Ingest new and changed active Skills and delete Skills no longer active."""
         active = {
@@ -251,9 +253,10 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
             except Exception as error:
                 raise SkillDiscoveryError(
                     f"RetrievalLoom could not index the Skill catalog: {type(error).__name__}"
-                ) from error
+                ) from None
             self._skills = active
 
+    @public
     async def discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
         """Return at most ``request.top_k`` active Skills in RetrievalLoom relevance order."""
         async with self._lifecycle.operation():
@@ -284,7 +287,7 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
         except Exception as error:
             raise SkillDiscoveryError(
                 f"RetrievalLoom Skill retrieval failed: {type(error).__name__}"
-            ) from error
+            ) from None
         ranked: dict[str, Skill] = {}
         for evidence in result.evidence:
             for source in evidence.sources:
@@ -295,6 +298,7 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
                         return list(ranked.values())
         return list(ranked.values())
 
+    @public
     async def aclose(self) -> None:
         """Close the engine if the provider created it; closing again does nothing.
 
@@ -319,7 +323,7 @@ class RetrievalLoomDiscoveryProvider(DiscoveryProvider):
         except Exception as error:
             raise SkillDiscoveryError(
                 f"RetrievalLoom engine failed to close: {type(error).__name__}"
-            ) from error
+            ) from None
 
 
 __all__ = [

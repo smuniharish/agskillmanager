@@ -78,8 +78,9 @@ New exports: `SkillEvidenceError`, `InMemorySkillEvidence`,
 - Cancelled mutations run to completion before `CancelledError` is re-raised.
 - Concurrent writers get `SkillConflictError` instead of overwriting newer work;
   writes beyond a source limit raise `SkillSourceLimitError`.
-- Messages of errors raised by custom components are withheld from callers; read
-  `__cause__` for diagnostics.
+- Messages of errors raised by custom components are withheld from callers,
+  including from `__cause__`, `__context__` and formatted tracebacks; log inside
+  the component to diagnose it.
 - After `aclose()` every operation raises `SkillManagerClosedError`; `aclose()` is
   idempotent, aggregates sanitized cleanup failures in an `ExceptionGroup` and
   retries only the resources that failed when called again. The manager

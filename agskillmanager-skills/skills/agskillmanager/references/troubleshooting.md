@@ -14,6 +14,10 @@
   its run could not be finished (the operation was applied).
 - `source_errors` reason withheld or locator `document-<hash>`: a custom source's
   details are hidden on purpose; check that source's own logs.
+- "raised by an injected component or library; its message is withheld": the
+  message and its whole cause chain are hidden on purpose; log inside that component.
+- `SkillConflictError` naming several documents: two files declare one Skill ID;
+  keep one and remove the others, then retry.
 - `SkillConflictError` from PostgreSQL `ensure_schema()`: equivalent active
   versions such as `1.0` and `1.0.0`; keep one active and call it again.
 - `SkillDependencyError` on large graphs: raise `dependency_max_steps`.

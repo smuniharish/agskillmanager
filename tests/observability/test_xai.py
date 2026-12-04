@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
@@ -17,6 +18,7 @@ from agxai import (
     XAIRuntime,
 )
 from feedback_manager import ExecutionContext
+from refresh_engine import RefreshRequest
 
 from skill_manager import (
     ApproveSkillRequest,
@@ -31,12 +33,16 @@ from skill_manager import (
     SkillEvidenceError,
     SkillLifecycleState,
     SkillManager,
+    SkillManagerConfig,
+    SkillManagerError,
     SkillManagerSetup,
     SkillNotFoundError,
     SkillOrigin,
     SkillQuery,
+    SkillSourceError,
+    dump_skill_yaml,
 )
-from tests.helpers import StaticGenerator, make_skill
+from tests.helpers import FlakyRegistry, MemorySource, StaticGenerator, make_skill
 
 if TYPE_CHECKING:
     from agxai import SemanticArtifact
@@ -254,6 +260,218 @@ async def test_a_cancelled_operation_finishes_a_cancelled_run(
     assert finish.await_args is not None
     assert finish.await_args.kwargs == {"cancelled": True}
     await runtime.close()
+
+
+def register_pairs(plugin: Collected) -> tuple[list[Evidence], list[Decision]]:
+    evidence = [
+        item for item in plugin.evidence() if item.metadata["operation"] == "register_skill"
+    ]
+    decisions = [item for item in plugin.decisions() if item.selected_action == "register_skill"]
+    return evidence, decisions
+
+
+async def test_a_retry_in_the_callers_run_resumes_without_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = Collected()
+    runtime = strict(plugin)
+    decide = runtime.record_decision
+    request = pending()
+    async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
+        await manager.list_skills(SkillQuery())
+        run = await runtime.start_run({})
+        with runtime.activate_run(run):
+            monkeypatch.setattr(
+                runtime, "record_decision", AsyncMock(side_effect=RuntimeError("offline"))
+            )
+            with pytest.raises(SkillEvidenceError):
+                await manager.register_skill(request)
+            assert await manager.list_skills(SkillQuery(states=frozenset({PENDING}))) == ()
+            monkeypatch.setattr(runtime, "record_decision", decide)
+            await manager.register_skill(request)
+        await runtime.finish_run(run)
+    await runtime.close()
+    (evidence,), (decision,) = register_pairs(plugin)
+    assert decision.evidence_ids == (evidence.id,)
+    assert decision.metadata["operation_key"] == evidence.metadata["operation_key"]
+
+
+async def test_a_retry_after_cancellation_between_the_records_reuses_the_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = Collected()
+    runtime = strict(plugin)
+    decide = runtime.record_decision
+    started = asyncio.Event()
+
+    async def hang(*_: object, **__: object) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    request = pending()
+    async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
+        await manager.list_skills(SkillQuery())
+        run = await runtime.start_run({})
+        with runtime.activate_run(run):
+            monkeypatch.setattr(runtime, "record_decision", hang)
+            task = asyncio.create_task(manager.register_skill(request))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            monkeypatch.setattr(runtime, "record_decision", decide)
+            await manager.register_skill(request)
+        await runtime.finish_run(run)
+    await runtime.close()
+    (evidence,), (decision,) = register_pairs(plugin)
+    assert decision.evidence_ids == (evidence.id,)
+
+
+async def test_attempts_in_separate_runs_share_the_operation_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = Collected()
+    runtime = strict(plugin)
+    request = pending()
+    async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
+        await manager.list_skills(SkillQuery())
+        decide = runtime.record_decision
+        monkeypatch.setattr(
+            runtime, "record_decision", AsyncMock(side_effect=RuntimeError("offline"))
+        )
+        with pytest.raises(SkillEvidenceError):
+            await manager.register_skill(request)
+        monkeypatch.setattr(runtime, "record_decision", decide)
+        await manager.register_skill(request)
+    await runtime.close()
+    # Each manager-owned run is finished with its outcome, so the orphaned
+    # evidence of the failed attempt is attributable through its key.
+    evidence, (decision,) = register_pairs(plugin)
+    assert len(evidence) == 2
+    assert {item.metadata["operation_key"] for item in evidence} == {
+        decision.metadata["operation_key"]
+    }
+    assert decision.evidence_ids == (evidence[1].id,)
+
+
+def source_outcomes(plugin: Collected) -> list[dict[str, object]]:
+    return [
+        dict(item.metadata)
+        for item in plugin.evidence()
+        if item.metadata["operation"] == "load_sources" and "outcome" in item.metadata
+    ]
+
+
+async def test_load_evidence_matches_the_resulting_catalog() -> None:
+    good, agent = make_skill("good"), make_skill("drafted", origin=SkillOrigin.AGENT)
+    source = MemorySource(
+        documents={
+            "good.yaml": dump_skill_yaml(good),
+            "z-copy.yaml": dump_skill_yaml(good),
+            "broken.yaml": "metadata: [unterminated",
+            "agent.yaml": dump_skill_yaml(agent),
+        }
+    )
+    source.errors["locked.yaml"] = "PermissionError"
+    offline = MemorySource("offline")
+    offline.script.fail("load", OSError("postgresql://admin:super-secret@db/skills"))
+    plugin = Collected()
+    runtime = strict(plugin)
+    setup = SkillManagerSetup(
+        sources=(source, offline),
+        xai_runtime=runtime,
+        config=SkillManagerConfig(allow_agent_skill_creation=False),
+    )
+    async with SkillManager(setup) as manager:
+        catalog = await manager.list_skills(SkillQuery())
+        assert [skill.skill_id for skill in catalog] == [good.skill_id]
+        loaded, failed = source_outcomes(plugin)
+        assert failed.pop("operation_key")
+        assert failed == {
+            "operation": "load_sources",
+            "source_id": "offline",
+            "outcome": "failed",
+            "failure": "OSError",
+        }
+        assert {key: value for key, value in loaded.items() if key.endswith("_count")} == {
+            "document_count": 5,
+            "accepted_count": 1,
+            "retained_count": 0,
+            "removed_count": 0,
+            "unreadable_count": 1,
+            "invalid_count": 1,
+            "conflict_count": 1,
+            "governance_count": 1,
+            "failed_count": 0,
+        }
+        assert loaded["outcome"] == "partial"
+        assert loaded["catalog_digest"] == sha256(good.skill_id.encode()).hexdigest()
+
+        # A known document that turns unreadable is retained; a deleted one is removed.
+        other = make_skill("other")
+        source.documents = {"other.yaml": dump_skill_yaml(other)}
+        source.errors = {"good.yaml": "PermissionError"}
+        plugin.artifacts.clear()
+        with pytest.raises(SkillSourceError, match="healthy sources were retained"):
+            await manager.refresh(RefreshRequest())
+        catalog = await manager.list_skills(SkillQuery())
+        (reloaded, _) = source_outcomes(plugin)
+        assert {skill.skill_id for skill in catalog} == {good.skill_id, other.skill_id}
+        assert (
+            reloaded["accepted_count"],
+            reloaded["retained_count"],
+            reloaded["removed_count"],
+            reloaded["unreadable_count"],
+        ) == (1, 1, 0, 1)
+
+        source.errors = {}
+        plugin.artifacts.clear()
+        await manager.refresh(RefreshRequest())
+        (reloaded, _) = source_outcomes(plugin)
+        assert [skill.skill_id for skill in await manager.list_skills(SkillQuery())] == [
+            other.skill_id
+        ]
+        assert (reloaded["outcome"], reloaded["removed_count"]) == ("loaded", 1)
+    await runtime.close()
+    assert not any("super-secret" in repr(item) for item in plugin.artifacts)
+
+
+async def test_a_retry_after_the_change_failed_records_no_new_evidence() -> None:
+    plugin = Collected()
+    runtime = strict(plugin)
+    registry = FlakyRegistry()
+    request = pending()
+    async with SkillManager(SkillManagerSetup(xai_runtime=runtime, registry=registry)) as manager:
+        await manager.list_skills(SkillQuery())
+        run = await runtime.start_run({})
+        with runtime.activate_run(run):
+            registry.script.fail("put", OSError("offline"))
+            with pytest.raises(SkillManagerError):
+                await manager.register_skill(request)
+            await manager.register_skill(request)
+        await runtime.finish_run(run)
+    await runtime.close()
+    # The decision to register this revision was recorded once; the retry applied it.
+    (evidence,), (decision,) = register_pairs(plugin)
+    assert decision.evidence_ids == (evidence.id,)
+
+
+async def test_a_document_the_registry_refuses_is_counted_as_failed() -> None:
+    plugin = Collected()
+    runtime = strict(plugin)
+    registry = FlakyRegistry()
+    registry.script.fail("put", OSError("offline"))
+    source = MemorySource(documents={"good.yaml": dump_skill_yaml(make_skill())})
+    setup = SkillManagerSetup(sources=(source,), registry=registry, xai_runtime=runtime)
+    async with SkillManager(setup) as manager:
+        assert await manager.list_skills(SkillQuery()) == ()
+    await runtime.close()
+    (outcome,) = source_outcomes(plugin)
+    assert (outcome["outcome"], outcome["failed_count"], outcome["accepted_count"]) == (
+        "partial",
+        1,
+        0,
+    )
 
 
 async def test_in_memory_evidence_is_bounded() -> None:

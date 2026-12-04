@@ -23,10 +23,13 @@ generation. The package does not authenticate reviewers.
   evidence of loaded `REJECTED` documents is verified against the feedback store;
   fabricated or mismatched evidence is refused.
 - Error messages of injected components and third-party libraries are withheld
-  from callers, `source_errors`, logs, events and evidence; the original error
-  stays chained as `__cause__`. Custom sources' locators are hashed and their
-  error text is withheld in `source_errors`, so a source cannot leak a DSN or
-  token through either.
+  from callers, `source_errors`, logs, events and evidence. A foreign error is
+  replaced by one of the same category naming only its type, and the replacement
+  applies to the whole `__cause__`/`__context__` chain and to exception-group
+  members, so `str`, `repr`, `args` and `traceback.format_exception` of a raised
+  error never contain a foreign message. Custom sources' locators are hashed and
+  their error text is withheld in `source_errors`, so a source cannot leak a DSN
+  or token through either.
 - Snapshots returned by custom sources and Skills returned by custom registries
   are revalidated (including `model_construct`-built instances) and checked
   against the request: a registry answering with another Skill, an inactive or

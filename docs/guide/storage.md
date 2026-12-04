@@ -71,12 +71,16 @@ registry.
 - Writes to a temporary file in the same directory, flushes it to disk, renames it
   atomically over the target and syncs the directory, so a document is never torn.
 - Finds a Skill's document by its `skill_id`, not its filename, also in a fresh
-  source that has not loaded yet: it checks the remembered file and
-  `<skill_id>.yaml`, then scans the directory. Custom filenames are preserved on
-  update and delete; new Skills are written to `<skill_id>.yaml`. If several files
-  declare the `skill_id`, or `<skill_id>.yaml` holds another Skill, reads and
-  writes raise `SkillConflictError` and nothing is written, so a second document
-  for an existing Skill is never created.
+  source that has not loaded yet. Every read, save and delete considers every
+  document under the directory lock (files unchanged since they were last parsed
+  are not read again), so a second file declaring the Skill is detected however
+  the first was found. Custom filenames are preserved on update and delete; new
+  Skills are written to `<skill_id>.yaml`. If several files declare the
+  `skill_id`, or `<skill_id>.yaml` holds another Skill, reads and writes raise
+  `SkillConflictError` and nothing is written or deleted; remove the extra file
+  and retry. A file that cannot be read fails the operation if it may hold the
+  Skill (`<skill_id>.yaml`, or a file last seen declaring it), so an unreadable
+  copy never hides a conflict.
 - A missing root is an empty source (created on the first write); a root that
   exists but is not a directory is a configuration error (`SkillSourceError`).
 - Holds an exclusive lock on `<root>/.agskillmanager.lock` (`filelock`) for every

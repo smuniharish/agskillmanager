@@ -15,6 +15,7 @@ from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field
 
 from skill_manager._frozen import FREEZE, FrozenDict
+from skill_manager._redaction import public
 from skill_manager._types import SkillId, SourceId
 from skill_manager.errors import (
     SkillConflictError,
@@ -313,14 +314,19 @@ class FilesystemSkillSource(SkillSource):
     they change a document a manager is about to write.
 
     A Skill's document is found by its ``skill_id`` field, under any file
-    name, without a preceding `load`: the file named by the last load and
-    ``<skill_id>.yaml`` are checked first, then the directory is scanned,
-    re-reading only files whose inode, size or modification time changed.
-    Existing documents are rewritten and deleted in place; new Skills are
-    written to ``<skill_id>.yaml``. A Skill defined by two files is a
-    conflict that must be repaired by hand, and a new Skill whose
+    name, without a preceding `load`. Every `read`, `save` and `delete`
+    scans the whole directory under the lock, re-reading only files whose
+    inode, size or modification time changed, so a file added since the
+    last call is always seen. Existing documents are rewritten and deleted
+    in place; new Skills are written to ``<skill_id>.yaml``. A Skill defined
+    by two files is ambiguous: `read`, `save` and `delete` raise
+    `SkillConflictError` until all but one file are removed, and `load`
+    reports every file after the first as a duplicate. A new Skill whose
     ``<skill_id>.yaml`` holds another document is refused, so a second
-    document is never created for one Skill.
+    document is never created for one Skill. Unreadable files (symbolic
+    links, non-regular, oversized or invalid UTF-8) are reported by `load`;
+    `read`, `save` and `delete` fail on an unreadable ``<skill_id>.yaml`` or
+    on a file last seen defining the Skill, and ignore other unreadable files.
 
     Args:
         config: The root directory, source identifier, limits and lock timeout.
@@ -336,7 +342,7 @@ class FilesystemSkillSource(SkillSource):
         self._lock = FileLock(
             self._root / LOCK_FILE, timeout=config.lock_timeout, preserve_lock_file=True
         )
-        self._paths: dict[str, Path] = {}
+        # Skill ID of each file, by name, valid while the file's signature is unchanged.
         self._entries: dict[str, _Entry] = {}
 
     @property
@@ -349,49 +355,49 @@ class FilesystemSkillSource(SkillSource):
         """Return the resolved source directory."""
         return self._root
 
+    @public
     async def load(self) -> SkillSourceSnapshot:
         """Read every Skill document in the root directory."""
-        snapshot, paths, entries = await self._run(
+        snapshot, entries = await self._run(
             self._load_sync, f"cannot list filesystem Skill source {self.source_id!r}"
         )
-        self._paths, self._entries = paths, entries
+        self._entries = entries
         return snapshot
 
+    @public
     async def read(self, ref: SkillRef) -> str | None:
         """Return the document of ``ref.skill_id``, or None if there is none."""
         located = await self._run(
             lambda: self._locked_current(ref.skill_id), f"cannot read Skill {ref.skill_id!r}"
         )
-        if located.text is not None:
-            self._paths[ref.skill_id] = located.path
         return located.text
 
+    @public
     async def save(self, request: SaveSkillDocumentRequest) -> None:
         """Atomically and durably write the document if the stored one is the expected one."""
         self._limits.check_size(request)
-        path = await self._run(
+        await self._run(
             lambda: self._save_sync(request), f"cannot persist Skill {request.skill_id!r}"
         )
-        self._paths[request.skill_id] = path
 
+    @public
     async def delete(self, request: DeleteSkillDocumentRequest) -> None:
         """Delete the document if it is the expected one."""
         await self._run(
             lambda: self._delete_sync(request), f"cannot delete Skill {request.skill_id!r}"
         )
-        self._paths.pop(request.skill_id, None)
 
     async def _run[T](self, work: Callable[[], T], message: str) -> T:
         try:
             return await asyncio.to_thread(work)
-        except Timeout as error:
+        except Timeout:
             raise SkillSourceError(
                 f"{message}: the directory lock was not acquired within {self._lock_timeout}s"
-            ) from error
-        except UnicodeDecodeError as error:
-            raise SkillSourceError(f"{message}: not valid UTF-8") from error
+            ) from None
+        except UnicodeDecodeError:
+            raise SkillSourceError(f"{message}: not valid UTF-8") from None
         except OSError as error:
-            raise SkillSourceError(f"{message}: {type(error).__name__}") from error
+            raise SkillSourceError(f"{message}: {type(error).__name__}") from None
 
     def _root_exists(self) -> bool:
         """Return whether the root exists; a root that is not a directory is invalid."""
@@ -403,9 +409,9 @@ class FilesystemSkillSource(SkillSource):
             raise SkillSourceError(f"Skill source {self.source_id!r} root is not a directory")
         return True
 
-    def _load_sync(self) -> tuple[SkillSourceSnapshot, dict[str, Path], dict[str, _Entry]]:
+    def _load_sync(self) -> tuple[SkillSourceSnapshot, dict[str, _Entry]]:
         if not self._root_exists():
-            return SkillSourceSnapshot(), {}, {}
+            return SkillSourceSnapshot(), {}
         with self._lock:
             names = self._names()
             if len(names) > self._limits.max_documents:
@@ -433,7 +439,7 @@ class FilesystemSkillSource(SkillSource):
                         continue
                     paths[skill_id] = self._root / name
                 documents[name] = text
-        return SkillSourceSnapshot(documents=documents, errors=errors), paths, entries
+        return SkillSourceSnapshot(documents=documents, errors=errors), entries
 
     def _names(self) -> list[str]:
         with os.scandir(self._root) as listing:
@@ -494,33 +500,31 @@ class FilesystemSkillSource(SkillSource):
     def _current(self, skill_id: str) -> _Located:
         """Find the document of a Skill by its ``skill_id``; call with the lock held.
 
+        Every file is considered, so a second file defining the Skill is
+        detected however the first was found; files whose signature is
+        unchanged since they were last parsed are not read again.
+
         Raises:
             SkillConflictError: If several files define the Skill.
         """
         default = self._root / f"{skill_id}.yaml"
-        occupied = False
-        for path in dict.fromkeys((self._paths.get(skill_id, default), default)):
-            try:
-                text, signature = self._read(path)
-            except FileNotFoundError:
-                continue
-            if self._skill_id(path.name, text, signature) == skill_id:
-                return _Located(path, text)
-            occupied = occupied or path == default
-        checked = {default.name, self._paths.get(skill_id, default).name}
         names = self._names()
         found: list[tuple[Path, str]] = []
         for name in names:
-            if name in checked:
-                continue
             path = self._root / name
             unchanged, cached = self._cached_skill_id(path)
             if unchanged and cached != skill_id:
                 continue
             try:
                 text, signature = self._read(path)
+            except FileNotFoundError:
+                continue
             except (OSError, SkillSourceError, UnicodeDecodeError):
-                # Unreadable documents are reported by `load`.
+                known = self._entries.get(name)
+                if name == default.name or (known is not None and known.skill_id == skill_id):
+                    # The file may hold this Skill; acting without it could fork the Skill.
+                    raise
+                # Other unreadable documents define no Skill; `load` reports them.
                 continue
             if self._skill_id(name, text, signature) == skill_id:
                 found.append((path, text))
@@ -531,15 +535,15 @@ class FilesystemSkillSource(SkillSource):
             )
         if found:
             return _Located(*found[0])
-        return _Located(default, None, occupied=occupied, stored_documents=len(names))
+        return _Located(default, None, occupied=default.name in names, stored_documents=len(names))
 
-    def _save_sync(self, request: SaveSkillDocumentRequest) -> Path:
+    def _save_sync(self, request: SaveSkillDocumentRequest) -> None:
         if not self._root_exists():
             self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._lock:
             path, current, occupied, stored = self._current(request.skill_id)
             if not request.plan(StoredSkillDocument(content=current)):
-                return path
+                return
             if current is None:
                 if occupied:
                     raise SkillConflictError(
@@ -561,7 +565,6 @@ class FilesystemSkillSource(SkillSource):
             finally:
                 temporary.unlink(missing_ok=True)
             _sync_directory(self._root)
-        return path
 
     def _delete_sync(self, request: DeleteSkillDocumentRequest) -> None:
         if not self._root_exists():

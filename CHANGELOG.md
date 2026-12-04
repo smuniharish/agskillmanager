@@ -61,7 +61,21 @@ request-object APIs of the new major releases of the first-party dependencies.
   `SkillManagerConfig.retain_unverified_rejections` sets the policy for events
   missing from, or unreadable in, the feedback store.
 - Error messages of injected components and third-party libraries are withheld at
-  the manager boundary (category kept, original chained as `__cause__`).
+  every public boundary (manager, PostgreSQL stores, filesystem source, discovery
+  provider, OpenTelemetry sink): the category is kept and the whole
+  `__cause__`/`__context__` chain and exception-group members are scrubbed, so
+  formatted tracebacks, logs, events and evidence never contain a foreign message.
+- `FilesystemSkillSource` checks every document on each read, save and delete, so
+  a second file declaring a Skill ID is detected even when the first was cached;
+  no operation acts on an ambiguous Skill, and an unreadable file that may hold
+  the Skill fails the operation instead of being skipped.
+- A registry write without a source is reconciled like any other: an error after
+  the write committed completes the registration, a concurrent change is a
+  `SkillConflictError`, and an unreadable outcome is a `SkillRollbackError`.
+- AGXAI evidence/decision pairs carry an `operation_key`; a retry in a caller's
+  run records only what is missing, never duplicate evidence or decisions.
+- Source loading records each source's outcome (accepted, retained, removed and
+  rejected documents by reason, and a digest of the resulting Skill IDs).
 - `RetrievalLoomDiscoveryProvider.aclose()` waits for in-flight discovery and
   indexing, rejects new calls and closes an owned engine once.
 - Every model revalidates instances, so `model_construct`-built invalid nested
@@ -69,8 +83,13 @@ request-object APIs of the new major releases of the first-party dependencies.
 - Cancellation: a started mutation runs to completion and then re-raises
   `CancelledError`, so stores never stay half-written.
 - `aclose()` is idempotent, waits for in-flight operations, closes every owned resource
-  even when some fail (failures raised together) and leaves injected collaborators
-  open; later calls raise `SkillManagerClosedError`.
+  even when some fail or are cancelled (failures raised together) and leaves injected
+  collaborators open; later calls raise `SkillManagerClosedError`. Concurrent calls
+  share one attempt, including one that fails at once, and a cancelled caller never
+  abandons the shutdown of the others.
+- `OpenTelemetrySkillObservabilitySink.aclose()` retries only the providers that
+  failed, handles a provider shared by traces and metrics once, treats a timed-out
+  flush as a failure and drops events once closing starts.
 - Models are deeply immutable (`FrozenDict` mappings); `Skill.replace(...)` revalidates.
   Credential-like keys are rejected at any depth, including lists of lists, without
   echoing values. URLs carrying credentials or token query parameters are rejected.

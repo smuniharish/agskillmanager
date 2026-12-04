@@ -1,11 +1,41 @@
-"""Mandatory AGXAI evidence for governed Skill operations."""
+"""Mandatory AGXAI evidence for governed Skill operations.
+
+Each governed operation records one evidence item and one decision linked to
+it. AGXAI offers no transaction spanning the two writes and no idempotency
+key, so the pair is not atomic. Instead:
+
+* The pair is identified by an ``operation_key``: a digest of the
+  operation, the evidence and decision types, the summary and the metadata.
+  Both artifacts carry it in their metadata, so an auditor can correlate an
+  evidence item with its decision, and attempts of one operation with each
+  other, across runs.
+* An `EvidenceLedger` remembers, per run, the pairs already recorded and the
+  evidence still waiting for its decision. Recording the same pair again in
+  the same run (a retry inside a caller-owned run) records nothing if the
+  decision exists, and only the decision if the evidence exists.
+* The pair is recorded under the ledger's lock, so concurrent attempts in
+  one run never record it twice. Cancellation is not shielded, so a hung
+  plugin cannot block it; a cancelled attempt leaves the evidence pending and
+  a retry in the same run records only the missing decision.
+* A failed or cancelled attempt in a run the manager started finishes that
+  run as failed or cancelled; its evidence remains, marked by the run's
+  outcome. A run the caller owns is joined and never finished here.
+
+If a plugin persists an artifact and then raises, AGXAI reports a failure
+and a retry may record that artifact again; durable plugins that need
+exactly-once storage can deduplicate by ``operation_key``.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import TYPE_CHECKING
+from weakref import WeakKeyDictionary
 
 from agxai import (
     DecisionInput,
@@ -18,11 +48,13 @@ from agxai import (
 )
 
 from skill_manager._async import run_to_completion
+from skill_manager._redaction import public_error
 from skill_manager.errors import SkillEvidenceError
 from skill_manager.observability import InMemorySkillEvidence
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
+    from uuid import UUID
 
     from agxai import Run
 
@@ -57,13 +89,51 @@ def check_runtime(runtime: XAIRuntime) -> None:
         raise ValueError("xai_runtime needs at least one XAIPlugin to receive evidence")
 
 
+@dataclass(slots=True)
+class _RunLedger:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Evidence ID of each pair whose decision is not recorded yet.
+    pending: dict[str, UUID] = field(default_factory=dict)
+    decided: set[str] = field(default_factory=set)
+
+
+class EvidenceLedger:
+    """The evidence/decision pairs recorded in each AGXAI run, forgotten with the run."""
+
+    def __init__(self) -> None:
+        self._runs: WeakKeyDictionary[Run, _RunLedger] = WeakKeyDictionary()
+
+    def of(self, run: Run) -> _RunLedger:
+        ledger = self._runs.get(run)
+        if ledger is None:
+            ledger = self._runs[run] = _RunLedger()
+        return ledger
+
+
+def operation_key(
+    evidence_type: EvidenceType,
+    decision_type: DecisionType,
+    summary: str,
+    details: Mapping[str, EvidenceValue],
+) -> str:
+    """Return the stable identity of one evidence/decision pair."""
+    payload = json.dumps(
+        [evidence_type.value, decision_type.value, summary, sorted(details.items())],
+        separators=(",", ":"),
+    )
+    return sha256(payload.encode()).hexdigest()[:32]
+
+
 class Recorder:
     """Records the evidence and decision of one governed operation into its run."""
 
-    def __init__(self, runtime: XAIRuntime, run: Run, operation: str) -> None:
+    def __init__(
+        self, runtime: XAIRuntime, run: Run, operation: str, ledger: EvidenceLedger
+    ) -> None:
         self._runtime = runtime
         self._run = run
         self._operation = operation
+        self._ledger = ledger
 
     async def record(
         self,
@@ -73,35 +143,56 @@ class Recorder:
         summary: str,
         metadata: Mapping[str, EvidenceValue],
     ) -> None:
-        """Record one evidence item and the decision linked to it.
+        """Record one evidence item and the decision linked to it, once per run.
 
         Raises:
-            SkillEvidenceError: If either cannot be recorded.
+            SkillEvidenceError: If either cannot be recorded; a retry in the
+                same run resumes where this attempt stopped.
         """
-        details = {"operation": self._operation, **metadata}
+        details: dict[str, EvidenceValue] = {"operation": self._operation, **metadata}
+        details["operation_key"] = operation_key(evidence_type, decision_type, summary, details)
         try:
-            evidence = await self._runtime.record_evidence(
-                EvidenceInput(evidence_type=evidence_type, summary=summary, metadata=details),
-                run=self._run,
-            )
-            await self._runtime.record_decision(
-                DecisionInput(
-                    selected_action=self._operation,
-                    decision_type=decision_type,
-                    evidence_ids=(evidence.id,),
-                    metadata=details,
-                ),
-                run=self._run,
-            )
+            await self._record(evidence_type, decision_type, summary, details)
         except Exception as error:
             raise SkillEvidenceError(
                 f"AGXAI evidence of {self._operation} could not be recorded"
             ) from error
 
+    async def _record(
+        self,
+        evidence_type: EvidenceType,
+        decision_type: DecisionType,
+        summary: str,
+        details: dict[str, EvidenceValue],
+    ) -> None:
+        key = str(details["operation_key"])
+        ledger = self._ledger.of(self._run)
+        async with ledger.lock:
+            if key in ledger.decided:
+                return
+            evidence_id = ledger.pending.get(key)
+            if evidence_id is None:
+                evidence = await self._runtime.record_evidence(
+                    EvidenceInput(evidence_type=evidence_type, summary=summary, metadata=details),
+                    run=self._run,
+                )
+                evidence_id = ledger.pending[key] = evidence.id
+            await self._runtime.record_decision(
+                DecisionInput(
+                    selected_action=self._operation,
+                    decision_type=decision_type,
+                    evidence_ids=(evidence_id,),
+                    metadata=details,
+                ),
+                run=self._run,
+            )
+            del ledger.pending[key]
+            ledger.decided.add(key)
+
 
 @asynccontextmanager
 async def evidence_run(
-    runtime: XAIRuntime, operation: str, context: Mapping[str, str]
+    runtime: XAIRuntime, operation: str, context: Mapping[str, str], ledger: EvidenceLedger
 ) -> AsyncGenerator[Recorder]:
     """Scope one governed operation to an AGXAI run.
 
@@ -114,6 +205,7 @@ async def evidence_run(
         runtime: The manager's runtime.
         operation: The operation name, recorded as the selected action.
         context: Correlation metadata, such as tenant and thread IDs.
+        ledger: The pairs already recorded per run, owned by the manager.
 
     Raises:
         SkillEvidenceError: If the run cannot be started, or cannot be
@@ -122,7 +214,7 @@ async def evidence_run(
     """
     current = runtime.current_run
     if current is not None:
-        yield Recorder(runtime, current, operation)
+        yield Recorder(runtime, current, operation, ledger)
         return
     try:
         run = await runtime.start_run(
@@ -135,7 +227,7 @@ async def evidence_run(
     outcome: BaseException | None = None
     try:
         with runtime.activate_run(run):
-            yield Recorder(runtime, run, operation)
+            yield Recorder(runtime, run, operation, ledger)
     except BaseException as error:
         outcome = error
         raise
@@ -147,10 +239,10 @@ async def _finish(
     runtime: XAIRuntime, run: Run, operation: str, outcome: BaseException | None
 ) -> None:
     cancelled = isinstance(outcome, asyncio.CancelledError)
+    # AGXAI records the error's message as evidence; it must never be a foreign message.
+    error = None if cancelled or outcome is None else public_error(outcome)
     try:
-        await run_to_completion(
-            runtime.finish_run(run, None if cancelled else outcome, cancelled=cancelled)
-        )
+        await run_to_completion(runtime.finish_run(run, error, cancelled=cancelled))
     except Exception as error:
         logger.warning(
             "skill_evidence_run_unfinished",
@@ -163,4 +255,11 @@ async def _finish(
         outcome.add_note(f"its AGXAI evidence run could not be finished: {type(error).__name__}")
 
 
-__all__ = ["Recorder", "check_runtime", "default_runtime", "evidence_run"]
+__all__ = [
+    "EvidenceLedger",
+    "Recorder",
+    "check_runtime",
+    "default_runtime",
+    "evidence_run",
+    "operation_key",
+]
