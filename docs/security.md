@@ -35,6 +35,11 @@ generation. The package does not authenticate reviewers.
   against the request: a registry answering with another Skill, an inactive or
   wrong version, or an unsorted or duplicated list is refused. A malformed
   snapshot fails only its own source; the last good revision is kept.
+- Feedback lookups are tenant-scoped by the request's `ExecutionContext`: decision
+  retries and replays, and the rejections passed to a generator, only see events of
+  the same tenant (or only unscoped events without a tenant), and returned events
+  are re-checked, so one tenant's reviewer feedback never reaches another's
+  generator even when they revise the same Skill.
 - AGXAI evidence is mandatory and strict: an operation whose evidence cannot be
   recorded is refused. Evidence holds identifiers, digests and states only.
 - Discovery provider results are re-checked by the manager: only `ACTIVE` catalog

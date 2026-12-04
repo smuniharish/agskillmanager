@@ -102,7 +102,7 @@ audit-grade provenance, inject an `XAIRuntime` whose plugins persist evidence;
 an injected runtime stays open for its owner.
 
 Operations join a run already active in the caller's context, otherwise each gets
-its own run. `ExecutionContext.tenant_id` of approval and rejection requests
+its own run. `ExecutionContext.tenant_id` of approval, rejection and generation requests
 becomes the decision's tenant, and its `thread_id`/`run_id` are recorded as
 `agent_thread_id`/`agent_run_id`. Use `with runtime.collect_runs() as runs:`
 around operations, then
