@@ -195,12 +195,17 @@ class GenerateSkillRequest(RequestModel):
         parent_skill_id: ``REJECTED`` revision to improve; its rejections are
             passed to the generator and the result joins its lineage.
         source_id: Source to persist to; defaults to the first source.
+        execution_context: Agent run context. Its ``tenant_id`` scopes the
+            parent's rejections: only that tenant's are passed to the
+            generator, and without a tenant only unscoped ones are. It is
+            forwarded to the generator and correlates the AGXAI run.
     """
 
     generator: SkillGenerator
     input: Any
     parent_skill_id: SkillId | None = None
     source_id: SourceId | None = None
+    execution_context: ExecutionContext | None = None
 
 
 def _no_reserved_keys(value: Mapping[str, Any]) -> Mapping[str, Any]:

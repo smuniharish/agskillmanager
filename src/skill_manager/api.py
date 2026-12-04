@@ -132,6 +132,8 @@ _REJECTED = frozenset({FeedbackStatus.REJECTED})
 _CLOSED = {True: FeedbackStatus.RESOLVED, False: FeedbackStatus.REJECTED}
 # Decision events searched when a decision is retried without an idempotency key.
 _DECISION_EVENT_LIMIT = 100
+# Requests whose execution context scopes feedback and correlates AGXAI runs.
+type _Scoped = ApproveSkillRequest | RejectSkillRequest | GenerateSkillRequest
 # Lifecycle changes a reloaded document may apply to the stored revision.
 _ADVANCES = frozenset(
     {
@@ -415,7 +417,10 @@ class SkillManager:
             SkillLifecycleError: If the parent is not ``REJECTED``.
             SkillGenerationError: If the generator returns no valid Skill.
         """
-        async with self._lifecycle.operation(), self._evidence_run("generate_skill") as evidence:
+        async with (
+            self._lifecycle.operation(),
+            self._evidence_run("generate_skill", request) as evidence,
+        ):
             self._require_agent_creation()
             await self._ensure_loaded()
             generator, parent = request.generator, None
@@ -423,9 +428,14 @@ class SkillManager:
                 parent = await self._registry.get(SkillRef(skill_id=request.parent_skill_id))
                 if parent.lifecycle.state is not SkillLifecycleState.REJECTED:
                     raise SkillLifecycleError("only a REJECTED Skill can be revised")
-            feedback = await self._rejections(parent) if parent is not None else ()
+            feedback = await self._rejections(parent, request) if parent is not None else ()
             candidate = await generator.generate(
-                SkillGenerationRequest(input=request.input, parent=parent, feedback=feedback)
+                SkillGenerationRequest(
+                    input=request.input,
+                    parent=parent,
+                    feedback=feedback,
+                    execution_context=request.execution_context,
+                )
             )
             if not isinstance(candidate, Skill):
                 raise SkillGenerationError(f"{type(generator).__name__} did not return a Skill")
@@ -734,7 +744,7 @@ class SkillManager:
             raise group
 
     def _evidence_run(
-        self, operation: str, request: ApproveSkillRequest | RejectSkillRequest | None = None
+        self, operation: str, request: _Scoped | None = None
     ) -> AbstractAsyncContextManager[Recorder]:
         return evidence_run(self._xai, operation, _correlation(request), self._evidence_ledger)
 
@@ -1360,10 +1370,19 @@ class SkillManager:
             ),
         )
 
-    async def _rejections(self, parent: Skill) -> tuple[SkillFeedback, ...]:
+    async def _rejections(
+        self, parent: Skill, request: GenerateSkillRequest
+    ) -> tuple[SkillFeedback, ...]:
+        """Return the newest rejections of ``parent`` recorded in the request's tenant.
+
+        feedback-manager filters by tenant before applying the limit; events of
+        another tenant are dropped again here, so a store ignoring the scope
+        can return fewer rejections but never another tenant's.
+        """
         limit = self._config.feedback_context_limit
         if limit == 0:
             return ()
+        scope = _tenant_scope(request)
         events: Sequence[FeedbackEvent] = await self._feedback.query(
             FeedbackQuery(
                 category=FeedbackCategory.REJECTION,
@@ -1372,8 +1391,10 @@ class SkillManager:
                 status=FeedbackStatus.REJECTED,
                 newest_first=True,
                 limit=limit,
+                **scope,
             )
         )
+        events = [event for event in events if _tenant_of(event) == scope["tenant_id"]]
         return tuple(
             SkillFeedback(
                 feedback_id=str(event.feedback_id),
@@ -1701,7 +1722,7 @@ def _facts(skill: Skill) -> dict[str, EvidenceValue]:
     }
 
 
-def _correlation(request: ApproveSkillRequest | RejectSkillRequest | None) -> dict[str, str]:
+def _correlation(request: _Scoped | None) -> dict[str, str]:
     """Return the AGXAI run metadata that correlates a decision with the caller's agent run."""
     context = None if request is None else request.execution_context
     if context is None:
@@ -1714,7 +1735,7 @@ def _correlation(request: ApproveSkillRequest | RejectSkillRequest | None) -> di
     return {key: value for key, value in fields.items() if value is not None}
 
 
-def _tenant_scope(request: ApproveSkillRequest | RejectSkillRequest) -> dict[str, Any]:
+def _tenant_scope(request: _Scoped) -> dict[str, Any]:
     """Return the `FeedbackQuery` fields feedback-manager scopes idempotency keys by."""
     context = request.execution_context
     tenant = None if context is None else context.tenant_id

@@ -52,7 +52,8 @@ Skill Manager owns validated instruction data and lifecycle, not agent execution
    / `RejectSkillRequest`; approvals are bound to skill_id, revision and
    content_digest. Regenerate only REJECTED Skills with
    `GenerateSkillRequest(..., parent_skill_id=...)`; the result gets a new ID and
-   revision + 1. Feedback never grants approval by itself.
+   revision + 1. Pass `execution_context=` in multi-tenant apps: the generator
+   receives only that tenant's rejections. Feedback never grants approval by itself.
 8. Use `async with SkillManager(setup)` (or `await manager.aclose()`); later calls
    raise `SkillManagerClosedError`. The manager closes only the defaults it
    created; close caller-owned collaborators separately.

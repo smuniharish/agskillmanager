@@ -52,6 +52,12 @@ optional `reason`. The review queue is
 
 Only a `REJECTED` Skill can be revised: `GenerateSkillRequest(parent_skill_id=...)`
 passes the parent and up to `feedback_context_limit` rejections to the generator.
+Rejections are scoped by the request's `execution_context`: with a `tenant_id`, only
+that tenant's rejections are passed (the limit applies within the tenant, newest
+first); without one, only rejections recorded without a tenant are. The context is
+also forwarded to the generator as `SkillGenerationRequest.execution_context` and
+correlates the AGXAI run. The Skill catalog itself is shared, so a revision of a
+Skill rejected in one tenant never receives another tenant's reviewer feedback.
 The result gets a **new** `skill_id`, `revision = parent.revision + 1`, origin
 `AGENT` and the parent in `provenance.parent_skill_ids`. A revision is never
 auto-approved because of its parent. Rejected revisions remain inspectable and

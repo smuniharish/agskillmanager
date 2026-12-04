@@ -1,6 +1,6 @@
 # Contributing
 
-Use Python 3.12 or newer and uv:
+Use Python 3.12, 3.13 or 3.14 (`requires-python = ">=3.12,<3.15"`) and uv:
 
 ```console
 uv sync --locked --all-extras --all-groups

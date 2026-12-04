@@ -14,7 +14,7 @@
 | `capability_filter` | `None` | Extra `Capability -> bool` predicate for resolved capabilities |
 | `include_unhealthy_capabilities` | `False` | Also resolve capabilities of unhealthy servers |
 | `capability_cache_size` | `1024` | Bounded cache; zero disables |
-| `feedback_context_limit` | `20` | Rejections supplied when regenerating |
+| `feedback_context_limit` | `20` | Rejections supplied when regenerating, applied within the request's tenant |
 | `dependency_max_steps` | `100_000` | Candidate selections one dependency resolution may try |
 | `error_history_size` | `100` | Bounded observability failure history |
 

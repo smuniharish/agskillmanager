@@ -25,6 +25,11 @@ request-object APIs of the new major releases of the first-party dependencies.
 
 ### Security and correctness hardening
 
+- Tenant isolation of rejection feedback: `GenerateSkillRequest` accepts an
+  `execution_context`, and the parent's rejections passed to a generator are those
+  of its tenant only (only unscoped ones without a tenant), with the limit applied
+  within the tenant. The context is forwarded to the generator
+  (`SkillGenerationRequest.execution_context`) and correlates the AGXAI run.
 - Approvals are bound to the reviewed Skill: the feedback event must target the
   `skill_id` and record its `skill_revision` and `content_digest` (SHA-256 of the
   canonical document). Changed instructions, a bumped revision or a reused approval ID

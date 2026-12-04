@@ -190,6 +190,24 @@ async def test_a_decision_is_correlated_with_the_agent_run() -> None:
     assert decision.context.metadata["agent_run_id"] == "run-9"
 
 
+async def test_a_generation_is_correlated_with_the_agent_run() -> None:
+    runtime = strict()
+    context = ExecutionContext(tenant_id="acme", thread_id="thread-7", run_id="run-9")
+    generator = StaticGenerator(make_skill())
+    with runtime.collect_runs() as runs:
+        async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
+            await manager.generate_skill(
+                GenerateSkillRequest(generator=generator, input="x", execution_context=context)
+            )
+    await runtime.close()
+    (decision,) = [
+        item for run in runs for item in run.decisions if item.selected_action == "generate_skill"
+    ]
+    assert decision.context.tenant_id == "acme"
+    assert decision.context.metadata["agent_run_id"] == "run-9"
+    assert generator.requests[-1].execution_context == context
+
+
 async def test_a_change_without_evidence_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = strict()
     async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:

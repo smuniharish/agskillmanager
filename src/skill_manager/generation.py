@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Annotated, Any
 
+from feedback_manager import ExecutionContext
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from skill_manager._frozen import FrozenDict, FrozenJson
@@ -35,7 +36,9 @@ class SkillGenerationRequest(BaseModel):
     Attributes:
         input: The caller's task description, prompt or structured input.
         parent: The rejected revision being improved, if any.
-        feedback: Rejections of ``parent``, newest first.
+        feedback: Rejections of ``parent`` recorded in the tenant of
+            ``execution_context`` (unscoped ones without a tenant), newest first.
+        execution_context: The caller's agent run context, if any.
     """
 
     model_config = ConfigDict(
@@ -45,6 +48,7 @@ class SkillGenerationRequest(BaseModel):
     input: Any
     parent: Skill | None = None
     feedback: Annotated[tuple[SkillFeedback, ...], Field(max_length=1000)] = ()
+    execution_context: ExecutionContext | None = None
 
 
 class SkillGenerator(ABC):
