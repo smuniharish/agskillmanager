@@ -33,8 +33,9 @@ receives a `SkillRef`, `by_name` a `SkillLookup` and `all` a `SkillQuery` (use
 `query.matches(skill)` and return results ordered by Skill ID). Apply
 `SkillRegistryContract` to each backend.
 
-Generators return Skill data and accept SkillGenerationRequest, including parent
-and rejection history. Validators return a Skill or raise SkillValidationError.
+Generators return Skill data and accept `SkillGenerationRequest`: `input`, `parent`,
+its rejections (newest first, scoped to the tenant of `execution_context`) and
+the `execution_context` itself. Validators return a Skill or raise SkillValidationError.
 Discovery providers receive `IndexSkillsRequest` and `DiscoverSkillsRequest` and
 return at most `request.top_k` Skills for which `request.matches(skill)` holds,
 never invented or duplicated Skills, and release owned resources in `aclose`. The

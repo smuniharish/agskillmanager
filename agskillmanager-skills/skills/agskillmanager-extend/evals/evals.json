@@ -4,7 +4,7 @@
     {
       "id": 1,
       "prompt": "Implement a custom YAML source for our object store.",
-      "expected_output": "Async SkillSource subclass whose load() returns SkillSourceSnapshot with per-locator errors, atomic idempotent save, delete(SkillRef) ignoring unknown IDs, passing SkillSourceContract."
+      "expected_output": "Async SkillSource subclass whose load() returns SkillSourceSnapshot with per-locator errors, read(SkillRef), conditional save(SaveSkillDocumentRequest) and delete(DeleteSkillDocumentRequest) decided by request.plan under a shared lock, size and capacity limits enforced, passing SkillSourceContract."
     },
     {
       "id": 2,

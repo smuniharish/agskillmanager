@@ -45,8 +45,7 @@ async def review(generator):
 `ApproveSkillRequest` and `RejectSkillRequest` also accept `metadata`, a
 feedback-manager `ExecutionContext` (`execution_context=`) and an
 `idempotency_key` that deduplicates the submitted feedback event; approvals take an
-optional `reason`. The review queue is
-`list_skills(SkillQuery(states=frozenset({SkillLifecycleState.PENDING_APPROVAL})))`.
+optional `reason`.
 
 ## Revisions and lineage
 

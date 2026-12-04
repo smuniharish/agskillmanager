@@ -24,16 +24,20 @@ Use existing async ABC seams. Never introduce a second lifecycle or storage faca
    seam; do not patch private manager attributes.
 2. For storage, copy [source_template.py](./assets/source_template.py) and replace
    dictionary operations with real backend operations. `load()` returns a
-   `SkillSourceSnapshot(documents=..., errors=...)`; `save(skill)` replaces
-   atomically; `delete(SkillRef)` ignores unknown IDs. Preserve locator
-   stability, idempotent replacement and source identity.
+   `SkillSourceSnapshot(documents=..., errors=...)`; `read(SkillRef)` reads
+   storage. `save(SaveSkillDocumentRequest)` and `delete(DeleteSkillDocumentRequest)`
+   are compare-and-swaps: under a lock shared by every writer, decide with
+   `request.plan(StoredSkillDocument(content=stored))` (False means an applied
+   retry, `SkillConflictError` a stale write) and enforce `SourceLimits` before
+   adding. Preserve locator stability and source identity.
 3. Run [check_source.py](./scripts/check_source.py) with `module:factory`
    (add `--registry` to run `SkillRegistryContract`). In pytest, subclass
    `SkillSourceContract` / `SkillRegistryContract` from `skill_manager.testing`
    and implement `make_source` / `make_registry` returning an empty disposable backend.
 4. For generation copy [generator_template.py](./assets/generator_template.py).
-   Return a validated Skill, consume parent/rejection context and let the manager
-   assign governance and lineage.
+   Return a validated Skill, consume parent/rejection context (already scoped to
+   `request.execution_context`'s tenant) and let the manager assign governance
+   and lineage.
 5. Preserve downstream configuration by accepting built clients, pools or runtimes.
    Document whether the adapter owns them; close only owned resources.
 6. Add failure, cancellation, concurrency and real-backend tests. Translate

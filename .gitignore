@@ -16,6 +16,5 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
-reports/
 /skills/
 /models/

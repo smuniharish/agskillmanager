@@ -186,7 +186,7 @@ request-object APIs of the new major releases of the first-party dependencies.
 | `manager.reject_skill(skill_id, feedback="f")` | `manager.reject_skill(RejectSkillRequest(skill_id=skill_id, feedback="f"))` |
 | `manager.list_pending_skills()` | `manager.list_skills(SkillQuery(states=frozenset({SkillLifecycleState.PENDING_APPROVAL})))` |
 | `manager.remove_skill(skill_id)` | `manager.remove_skill(RemoveSkillRequest(skill_id=skill_id))` |
-| `registry.get(skill_id)` / `source.delete(skill_id)` | `registry.get(SkillRef(skill_id=skill_id))` / `source.delete(SkillRef(skill_id=skill_id))` |
+| `registry.get(skill_id)` / `source.delete(skill_id)` | `registry.get(SkillRef(skill_id=skill_id))` / `source.delete(DeleteSkillDocumentRequest(skill_id=skill_id, expected=document))` |
 | `manager.list_skills(states=[...], origins=[...])` | `manager.list_skills(SkillQuery(states=frozenset(...), origins=frozenset(...)))` |
 | `manager.build_bundle([skill])` | `manager.build_bundle(BuildBundleRequest(skills=(skill,)))` |
 | `manager.refresh()` / `manager.refresh(metadata={...})` | `manager.refresh(RefreshRequest(metadata={...}))` |
