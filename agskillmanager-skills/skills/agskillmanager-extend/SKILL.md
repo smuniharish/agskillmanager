@@ -37,8 +37,9 @@ Use existing async ABC seams. Never introduce a second lifecycle or storage faca
 5. Preserve downstream configuration by accepting built clients, pools or runtimes.
    Document whether the adapter owns them; close only owned resources.
 6. Add failure, cancellation, concurrency and real-backend tests. Translate
-   backend-specific errors into package errors with chained causes; never turn
-   failures into empty success results.
+   backend-specific errors into package errors with chained causes (the manager
+   withholds their messages from callers); never turn failures into empty success
+   results.
 7. Run contracts, lint, type checks and one real integration call.
 
 ## Resources

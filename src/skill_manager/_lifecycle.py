@@ -27,14 +27,19 @@ class LifecycleState(StrEnum):
 
 
 class Lifecycle:
-    """Track running operations and run cleanup exactly once per ``aclose`` attempt.
+    """Track running operations and run cleanup once per ``aclose`` attempt.
 
-    Concurrent ``close`` callers share one cleanup task. Cancelling a caller
-    while running operations are still awaited abandons the attempt: nothing
-    was released, the state becomes ``FAILED`` and a later ``close`` retries.
-    Once cleanup has started it is never cancelled: a cancelled caller waits
-    for it to end, then receives the cancellation, so resources are never
-    left half-closed.
+    Concurrent ``close`` callers share one cleanup attempt, and its outcome
+    is delivered to all of them. A failed attempt is retried only by a
+    ``close`` call made after at least one caller has received the failure,
+    so a fast failure is never retried behind a concurrent caller's back.
+
+    Cancelling a caller while running operations are still awaited releases
+    that caller at once if others are waiting; if it was the last caller, the
+    attempt is abandoned: nothing was released, the state becomes ``FAILED``
+    and a later ``close`` retries. Once cleanup has started it is never
+    cancelled by a caller: a cancelled caller waits for it to end, then
+    receives the cancellation, so resources are never left half-closed.
 
     Args:
         closed_error: Builds the error raised by operations started after closing began.
@@ -47,6 +52,8 @@ class Lifecycle:
         self._idle = asyncio.Event()
         self._idle.set()
         self._cleanup: asyncio.Task[None] | None = None
+        self._observed = False
+        self._waiters = 0
         self._releasing = False
 
     @property
@@ -82,23 +89,38 @@ class Lifecycle:
         """
         if self._state is LifecycleState.CLOSED:
             return
-        if self._cleanup is None or self._cleanup.done():
-            self._state = LifecycleState.CLOSING
-            self._cleanup = asyncio.ensure_future(self._run(cleanup))
         task = self._cleanup
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.wait((task,))
-            except asyncio.CancelledError:
-                cancelled = True
-                if not self._releasing:
-                    task.cancel()
-        if cancelled:
-            if not task.cancelled():
-                task.exception()  # Retrieved here; the caller receives its cancellation.
+        if task is None or (task.done() and self._observed):
+            self._state = LifecycleState.CLOSING
+            self._observed = False
+            task = self._cleanup = asyncio.ensure_future(self._run(cleanup))
+        if await self._wait(task):
+            if task.done():
+                self._observed = True
+                if not task.cancelled():
+                    task.exception()  # Retrieved here; the caller receives its cancellation.
             raise asyncio.CancelledError
+        self._observed = True
         task.result()
+
+    async def _wait(self, task: asyncio.Task[None]) -> bool:
+        """Wait for ``task``; return whether this caller was cancelled."""
+        cancelled = False
+        self._waiters += 1
+        try:
+            while not task.done():
+                try:
+                    await asyncio.wait((task,))
+                except asyncio.CancelledError:
+                    cancelled = True
+                    if self._releasing:
+                        continue
+                    if self._waiters > 1:
+                        break
+                    task.cancel()
+        finally:
+            self._waiters -= 1
+        return cancelled
 
     async def _run(self, cleanup: Callable[[], Awaitable[None]]) -> None:
         try:

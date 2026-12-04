@@ -15,7 +15,7 @@
 | `source_errors` value is "the reason reported by a custom source is withheld" | Custom-source reasons and locators are hidden; check the source's own logs |
 | `SkillSourceLimitError` | The document is larger than `max_document_bytes`, or the source holds `max_documents` documents |
 | `REJECTED` document ignored on load | Its rejection evidence is not in the feedback store; use a persistent store or set `retain_unverified_rejections=True` |
-| Message "raised by an injected component" | The original error is in `__cause__`; inspect it in secure diagnostics |
+| Message "raised by an injected component" | The named type was raised by a source, registry, provider or library; its message is withheld everywhere, so reproduce with logging inside that component |
 | Approval or rejection failed part-way | Retry the same request; it resumes the same feedback event |
 | `SkillManagerClosedError` | The manager was closed; create a new one |
 | `SkillDependencyError` on a large catalog | Resolution exceeded `dependency_max_steps`; raise it or simplify constraints |

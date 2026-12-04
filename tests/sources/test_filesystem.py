@@ -12,15 +12,21 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from filelock import FileLock
+from refresh_engine import RefreshRequest
 
 from skill_manager import (
     DeleteSkillDocumentRequest,
     FilesystemSkillSource,
     FilesystemSkillSourceConfig,
+    RegisterSkillRequest,
+    RemoveSkillRequest,
     SaveSkillDocumentRequest,
     Skill,
     SkillConflictError,
+    SkillManager,
     SkillManagerError,
+    SkillManagerSetup,
+    SkillQuery,
     SkillRef,
     SkillSourceError,
     SkillYamlDocument,
@@ -440,6 +446,79 @@ async def test_a_skill_defined_by_several_documents_is_refused(tmp_path: Path) -
     assert (tmp_path / "one.yaml").read_text(encoding="utf-8") == dump_skill_yaml(skill)
 
 
+async def test_a_duplicate_added_after_load_is_detected_by_every_operation(
+    tmp_path: Path,
+) -> None:
+    skill = make_skill()
+    ref = SkillRef(skill_id=skill.skill_id)
+    (tmp_path / "custom.yaml").write_text(dump_skill_yaml(skill), encoding="utf-8", newline="")
+    source = filesystem(tmp_path)
+    assert set((await source.load()).documents) == {"custom.yaml"}
+    # A cached read must not hide a second document that appears later.
+    assert await source.read(ref) == dump_skill_yaml(skill)
+    (tmp_path / "zcopy.yaml").write_text(dump_skill_yaml(skill), encoding="utf-8", newline="")
+    changed = skill.replace(revision=2, instructions=("Changed.",))
+    for operation in (
+        source.read(ref),
+        source.save(save(changed, skill)),
+        source.delete(delete(skill)),
+    ):
+        with pytest.raises(SkillConflictError, match=r"custom\.yaml, zcopy\.yaml"):
+            await operation
+    assert (await source.load()).errors == {
+        "zcopy.yaml": "duplicate skill_id, already defined in custom.yaml"
+    }
+    for name in ("custom.yaml", "zcopy.yaml"):
+        assert (tmp_path / name).read_text(encoding="utf-8") == dump_skill_yaml(skill)
+
+    (tmp_path / "custom.yaml").unlink()
+    assert await source.read(ref) == dump_skill_yaml(skill)
+    await source.save(save(changed, skill))
+    assert sorted(item.name for item in tmp_path.iterdir()) == [LOCK_FILE, "zcopy.yaml"]
+    await source.delete(delete(changed))
+    assert (await source.load()).documents == {}
+    assert await source.read(ref) is None
+
+
+async def test_concurrent_operations_never_act_on_an_ambiguous_skill(tmp_path: Path) -> None:
+    skill = make_skill()
+    for name in ("a.yaml", "b.yaml"):
+        (tmp_path / name).write_text(dump_skill_yaml(skill), encoding="utf-8", newline="")
+    sources = [filesystem(tmp_path) for _ in range(4)]
+    changed = skill.replace(revision=2, instructions=("Changed.",))
+    outcomes = await asyncio.gather(
+        *(
+            operation
+            for source in sources
+            for operation in (source.save(save(changed, skill)), source.delete(delete(skill)))
+        ),
+        return_exceptions=True,
+    )
+    assert all(isinstance(outcome, SkillConflictError) for outcome in outcomes)
+    for name in ("a.yaml", "b.yaml"):
+        assert (tmp_path / name).read_text(encoding="utf-8") == dump_skill_yaml(skill)
+
+
+async def test_a_known_document_that_becomes_unreadable_fails_closed(tmp_path: Path) -> None:
+    skill = make_skill()
+    custom = tmp_path / "custom.yaml"
+    custom.write_text(dump_skill_yaml(skill), encoding="utf-8", newline="")
+    (tmp_path / "unrelated.yaml").write_bytes(b"\xff")
+    source = filesystem(tmp_path)
+    assert await source.read(SkillRef(skill_id=skill.skill_id)) == dump_skill_yaml(skill)
+    custom.write_bytes(b"\xff\xfe")
+    # Writing <skill_id>.yaml now would leave two documents once custom.yaml is repaired.
+    with pytest.raises(SkillSourceError, match="not valid UTF-8"):
+        await source.save(save(skill))
+    with pytest.raises(SkillSourceError, match="not valid UTF-8"):
+        await source.delete(delete(skill))
+    assert sorted(item.name for item in tmp_path.iterdir()) == [
+        LOCK_FILE,
+        "custom.yaml",
+        "unrelated.yaml",
+    ]
+
+
 async def test_a_default_filename_holding_another_document_is_not_overwritten(
     tmp_path: Path,
 ) -> None:
@@ -501,3 +580,34 @@ async def test_processes_updating_a_custom_filename_have_one_winner(tmp_path: Pa
     assert (tmp_path / "custom.yaml").read_text(encoding="utf-8") == dump_skill_yaml(
         updates[outcomes.index("saved")]
     )
+
+
+async def test_a_removal_blocked_by_a_duplicate_is_not_undone_by_refresh(tmp_path: Path) -> None:
+    source = FilesystemSkillSource(FilesystemSkillSourceConfig(root=tmp_path))
+    async with SkillManager(SkillManagerSetup(sources=(source,))) as manager:
+        skill = await manager.register_skill(RegisterSkillRequest(skill=make_skill()))
+        original = tmp_path / f"{skill.skill_id}.yaml"
+        duplicate = tmp_path / "copy.yaml"
+        duplicate.write_bytes(original.read_bytes())
+        with pytest.raises(SkillConflictError, match="several documents"):
+            await manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+        # Nothing was removed: the catalog and both documents are unchanged.
+        assert original.exists()
+        assert await manager.list_skills(SkillQuery()) == (skill,)
+
+        duplicate.unlink()
+        await manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+        await manager.refresh(RefreshRequest())
+        assert await manager.list_skills(SkillQuery()) == ()
+        assert not any(tmp_path.glob("*.yaml"))
+
+
+async def test_a_document_deleted_while_scanning_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = FilesystemSkillSource(FilesystemSkillSourceConfig(root=tmp_path))
+    skill = make_skill()
+    await source.save(save(skill))
+    listed = source._names
+    monkeypatch.setattr(source, "_names", lambda: [*listed(), "vanished.yaml"])
+    assert await source.read(SkillRef(skill_id=skill.skill_id)) == dump_skill_yaml(skill)

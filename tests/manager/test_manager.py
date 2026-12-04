@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import traceback
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -607,8 +608,10 @@ async def test_scheduler_stop_failures_are_reported(monkeypatch: pytest.MonkeyPa
     with pytest.raises(ExceptionGroup) as caught:
         await manager.aclose()
     (error,) = caught.value.exceptions
-    assert "stuck" not in str(error)
-    assert str(error.__cause__) == "stuck"
+    assert "stuck" not in "".join(traceback.format_exception(caught.value))
+    assert str(error) == (
+        "RuntimeError raised by an injected component or library; its message is withheld"
+    )
 
 
 async def test_source_documents_are_isolated_and_synced() -> None:

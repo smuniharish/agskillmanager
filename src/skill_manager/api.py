@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import OrderedDict, deque
-from contextlib import asynccontextmanager
+from collections import Counter, OrderedDict, deque
 from datetime import UTC, datetime
 from hashlib import sha256
-from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Self
 from uuid import UUID
@@ -38,7 +36,6 @@ from refresh_engine import (
     TriggerSource,
 )
 
-from skill_manager import errors as _errors
 from skill_manager._async import run_to_completion
 from skill_manager._boundary import (
     WITHHELD,
@@ -49,8 +46,9 @@ from skill_manager._boundary import (
 )
 from skill_manager._frozen import thaw
 from skill_manager._lifecycle import Lifecycle
+from skill_manager._redaction import describe, public
 from skill_manager._types import new_skill_id
-from skill_manager._xai import default_runtime, evidence_run
+from skill_manager._xai import EvidenceLedger, default_runtime, evidence_run
 from skill_manager.config import SkillManagerConfig, SkillManagerSetup
 from skill_manager.discovery import RetrievalLoomDiscoveryProvider
 from skill_manager.errors import (
@@ -59,7 +57,6 @@ from skill_manager.errors import (
     SkillBundleError,
     SkillConflictError,
     SkillCreationDisabledError,
-    SkillDependencyCycleError,
     SkillDiscoveryError,
     SkillGenerationError,
     SkillGovernanceError,
@@ -115,7 +112,7 @@ from skill_manager.sources import (
 from skill_manager.validation import _summarize, dump_skill_yaml, parse_skill_yaml
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from agxai import XAIRuntime
@@ -144,69 +141,6 @@ _ADVANCES = frozenset(
 )
 # Failures a source raises before changing anything, so there is nothing to restore.
 _REFUSED = (SkillConflictError, SkillSourceLimitError)
-_PACKAGE = Path(__file__).resolve().parent
-# Contract test helpers run inside the package but raise on behalf of injected components.
-_CONTRACTS = _PACKAGE / "testing.py"
-# Package error classes whose constructor takes one message.
-_CATEGORIES = tuple(
-    cls
-    for cls in vars(_errors).values()
-    if isinstance(cls, type)
-    and issubclass(cls, SkillManagerError)
-    and cls not in {SkillRollbackError, SkillDependencyCycleError}
-)
-
-
-def _trusted(error: BaseException) -> bool:
-    """Return whether ``error`` was raised by Skill Manager code, so its message is safe.
-
-    Messages raised by this package never include secrets or input values.
-    Messages of injected collaborators and third-party libraries may.
-    """
-    frame = error.__traceback__
-    if frame is None:
-        return False
-    while frame.tb_next is not None:
-        frame = frame.tb_next
-    filename = Path(frame.tb_frame.f_code.co_filename).resolve()
-    return filename.is_relative_to(_PACKAGE) and filename != _CONTRACTS
-
-
-def _describe(error: BaseException) -> str:
-    """Return a caller-safe description: the message of package errors, else the type."""
-    if isinstance(error, SkillManagerError) and _trusted(error):
-        return str(error)
-    return type(error).__name__
-
-
-def _sanitize(error: Exception) -> Exception:
-    """Return ``error`` if its message is safe, else an error of the same category without it.
-
-    The category is the nearest Skill Manager error class in the error's
-    hierarchy, `SkillManagerError` for foreign errors. The original is chained
-    as ``__cause__``, so diagnostics keep the full failure. The members of a
-    `SkillRollbackError` are sanitized one by one.
-    """
-    if isinstance(error, SkillRollbackError):
-        # Members this package grouped without raising them, such as a wrapped
-        # cancellation, have no traceback; they are trusted only in a trusted group.
-        own = _trusted(error)
-        members = [
-            member if own and member.__traceback__ is None else _sanitize(member)
-            for member in error.exceptions
-        ]
-        if all(new is old for new, old in zip(members, error.exceptions, strict=True)):
-            return error
-        return SkillRollbackError(error.message, members)
-    if isinstance(error, SkillManagerError) and _trusted(error):
-        return error
-    category = next((cls for cls in type(error).__mro__ if cls in _CATEGORIES), SkillManagerError)
-    safe = category(
-        f"{type(error).__name__} raised by an injected component;"
-        " its message is withheld and the error is chained as __cause__"
-    )
-    safe.__cause__ = error
-    return safe
 
 
 class SkillManager:
@@ -237,9 +171,12 @@ class SkillManager:
     mutation lock is taken first, then each store's lock for one call.
 
     Errors raised to callers are sanitized: messages of injected components
-    and third-party libraries are withheld, the error category is kept, and
-    the original error is chained as ``__cause__`` for diagnostics. What
-    custom sources and registries return is revalidated before it is used.
+    and third-party libraries are withheld and replaced by an error of the
+    same category naming only the original type, and the whole
+    ``__cause__``/``__context__`` chain and every exception-group member is
+    scrubbed the same way, so a formatted traceback holds no foreign message.
+    What custom sources and registries return is revalidated before it is
+    used.
 
     Every governed operation (registration, generation, approval, rejection,
     removal, discovery, bundle composition and source loading) runs in an
@@ -287,6 +224,7 @@ class SkillManager:
             else NoOpSkillObservabilitySink()
         )
         self._xai = setup.xai_runtime if setup.xai_runtime is not None else default_runtime()
+        self._evidence_ledger = EvidenceLedger()
         # Closers of the defaults the manager created, in closing order; each is
         # dropped once it succeeds, so a retried `aclose` closes only what is left.
         self._unreleased: list[Callable[[], Awaitable[None]]] = [
@@ -369,6 +307,7 @@ class SkillManager:
         """
         return tuple(self._observability_errors)
 
+    @public
     async def load(self, request: LoadSkillRequest) -> Skill:
         """Return a Skill by immutable ID, or the active Skill with a name and optional version.
 
@@ -377,10 +316,11 @@ class SkillManager:
             SkillSourceError: If nothing matches and a source failed to load,
                 so the Skill may exist in the unreadable source.
         """
-        async with self._operation():
+        async with self._lifecycle.operation():
             await self._ensure_loaded()
             return await self._lookup(request)
 
+    @public
     async def discover(self, request: DiscoverSkillsRequest) -> list[Skill]:
         """Return at most ``request.top_k`` active Skills ranked for ``request.query``.
 
@@ -391,7 +331,7 @@ class SkillManager:
         Raises:
             SkillDiscoveryError: If the provider fails or returns a non-Skill.
         """
-        async with self._operation(), self._evidence_run("discover_skills") as evidence:
+        async with self._lifecycle.operation(), self._evidence_run("discover_skills") as evidence:
             await self._ensure_loaded()
             await self._reindex_if_needed()
             results = await self._discovery.discover(request)
@@ -428,6 +368,7 @@ class SkillManager:
             )
             return matches
 
+    @public
     async def register_skill(self, request: RegisterSkillRequest) -> Skill:
         """Validate, govern, register and persist one Skill revision.
 
@@ -449,7 +390,7 @@ class SkillManager:
             SkillSourceError: If persistence fails.
             SkillRollbackError: If a failed write could not be undone.
         """
-        async with self._operation(), self._evidence_run("register_skill") as evidence:
+        async with self._lifecycle.operation(), self._evidence_run("register_skill") as evidence:
             await self._ensure_loaded()
             skill = await self._register(
                 request.skill,
@@ -461,6 +402,7 @@ class SkillManager:
             await self._emit_registered(skill)
             return skill
 
+    @public
     async def generate_skill(self, request: GenerateSkillRequest) -> Skill:
         """Generate, govern and register an agent Skill; it is never approved implicitly.
 
@@ -473,7 +415,7 @@ class SkillManager:
             SkillLifecycleError: If the parent is not ``REJECTED``.
             SkillGenerationError: If the generator returns no valid Skill.
         """
-        async with self._operation(), self._evidence_run("generate_skill") as evidence:
+        async with self._lifecycle.operation(), self._evidence_run("generate_skill") as evidence:
             self._require_agent_creation()
             await self._ensure_loaded()
             generator, parent = request.generator, None
@@ -520,6 +462,7 @@ class SkillManager:
             await self._emit_registered(skill)
             return skill
 
+    @public
     async def approve_skill(self, request: ApproveSkillRequest) -> Skill:
         """Record a human approval and activate a ``PENDING_APPROVAL`` Skill.
 
@@ -539,6 +482,7 @@ class SkillManager:
         """
         return await self._decide(request, approve=True)
 
+    @public
     async def reject_skill(self, request: RejectSkillRequest) -> Skill:
         """Record a human rejection and retain the ``REJECTED`` revision for audit.
 
@@ -554,16 +498,18 @@ class SkillManager:
         """
         return await self._decide(request, approve=False)
 
+    @public
     async def list_skills(self, request: SkillQuery) -> tuple[Skill, ...]:
         """Return registered revisions matching the lifecycle state and origin filters.
 
         ``SkillQuery()`` lists every revision; filter by
         ``SkillLifecycleState.PENDING_APPROVAL`` for the review queue.
         """
-        async with self._operation():
+        async with self._lifecycle.operation():
             await self._ensure_loaded()
             return await self._registry.all(request)
 
+    @public
     async def remove_skill(self, request: RemoveSkillRequest) -> None:
         """Delete a non-rejected revision from the catalog and its source.
 
@@ -573,7 +519,7 @@ class SkillManager:
             SkillConflictError: If another manager changed the Skill meanwhile.
             SkillRollbackError: If a failed removal could not be undone.
         """
-        async with self._operation(), self._evidence_run("remove_skill") as evidence:
+        async with self._lifecycle.operation(), self._evidence_run("remove_skill") as evidence:
             await self._ensure_loaded()
             async with self._mutation_lock:
                 skill = await run_to_completion(
@@ -583,6 +529,7 @@ class SkillManager:
                 "skill.removed", skill_id=skill.skill_id, skill_name=skill.metadata.name
             )
 
+    @public
     async def build_bundle(self, request: BuildBundleRequest) -> SkillBundle:
         """Resolve dependencies and MCP capabilities into a `SkillBundle`.
 
@@ -592,7 +539,7 @@ class SkillManager:
             SkillDependencyError: If a dependency cannot be resolved.
             CapabilityResolutionError: If a required capability is unavailable.
         """
-        async with self._operation(), self._evidence_run("build_bundle") as evidence:
+        async with self._lifecycle.operation(), self._evidence_run("build_bundle") as evidence:
             await self._ensure_loaded()
             roots: list[Skill] = []
             for item in request.skills:
@@ -651,6 +598,7 @@ class SkillManager:
             )
             return bundle
 
+    @public
     async def refresh(self, request: RefreshRequest) -> RefreshResult | None:
         """Run the refresh engine, if any, then reload every Skill source.
 
@@ -664,7 +612,7 @@ class SkillManager:
         Raises:
             SkillSourceError: If the refresh engine fails or any source fails.
         """
-        async with self._operation(), self._evidence_run("refresh"):
+        async with self._lifecycle.operation(), self._evidence_run("refresh"):
             result: RefreshResult | None = None
             engine = self._setup.refresh_engine
             if engine is not None:
@@ -693,6 +641,7 @@ class SkillManager:
                 )
             return result
 
+    @public
     async def schedule_refresh(self, request: ScheduleRefreshRequest) -> AsyncScheduler:
         """Start a refresh-engine `AsyncScheduler` that calls `refresh` every ``interval`` seconds.
 
@@ -704,7 +653,7 @@ class SkillManager:
             SkillGovernanceError: If a scheduler is already running.
             SkillManagerClosedError: If the manager is closing.
         """
-        async with self._operation(), self._scheduler_lock:
+        async with self._lifecycle.operation(), self._scheduler_lock:
             if self._scheduler is not None:
                 raise SkillGovernanceError("a scheduled refresh is already running")
             metadata = thaw(request.metadata)
@@ -726,6 +675,7 @@ class SkillManager:
             self._scheduler = scheduler
             return scheduler
 
+    @public
     async def aclose(self) -> None:
         """Stop new work, wait for running operations, and release owned resources.
 
@@ -747,40 +697,46 @@ class SkillManager:
 
     async def _release(self) -> None:
         failures: list[Exception] = []
-        async with self._scheduler_lock:
-            if self._scheduler is not None:
-                try:
-                    await self._scheduler.stop()
-                except Exception as error:
-                    failures.append(_sanitize(error))
-                else:
-                    self._scheduler = None
-        for close in tuple(self._unreleased):
+        cancelled = False
+
+        async def attempt(close: Callable[[], Awaitable[None]]) -> bool:
+            nonlocal cancelled
             try:
                 await close()
+            except asyncio.CancelledError:
+                # Every resource is still attempted; a cancellation of this
+                # cleanup is delivered once they all have been.
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    cancelled = True
+                else:
+                    failures.append(SkillManagerError("releasing a resource was cancelled"))
+                return False
             except Exception as error:
-                failures.append(_sanitize(error))
-            else:
-                self._unreleased.remove(close)
-        if failures:
-            raise ExceptionGroup("SkillManager could not release every resource", failures)
+                failures.append(error)
+                return False
+            return True
 
-    @asynccontextmanager
-    async def _operation(self) -> AsyncGenerator[None]:
-        """Track a public operation and sanitize the errors it raises to the caller."""
-        async with self._lifecycle.operation():
-            try:
-                yield
-            except Exception as error:
-                safe = _sanitize(error)
-                if safe is error:
-                    raise
-                raise safe from error
+        async with self._scheduler_lock:
+            if self._scheduler is not None and await attempt(self._scheduler.stop):
+                self._scheduler = None
+        for close in tuple(self._unreleased):
+            if await attempt(close):
+                self._unreleased.remove(close)
+        group = (
+            ExceptionGroup("SkillManager could not release every resource", failures)
+            if failures
+            else None
+        )
+        if cancelled:
+            raise asyncio.CancelledError from group
+        if group is not None:
+            raise group
 
     def _evidence_run(
         self, operation: str, request: ApproveSkillRequest | RejectSkillRequest | None = None
     ) -> AbstractAsyncContextManager[Recorder]:
-        return evidence_run(self._xai, operation, _correlation(request))
+        return evidence_run(self._xai, operation, _correlation(request), self._evidence_ledger)
 
     async def _lookup(self, request: LoadSkillRequest) -> Skill:
         key = request.name_or_skill_id
@@ -971,16 +927,22 @@ class SkillManager:
 
     async def _write(self, skill: Skill, source: SkillSource | None) -> None:
         await self._registry.check_put(skill)
-        if source is None:
-            await self._registry.put(skill)
-            self._mark_index_dirty()
-            return
         previous = await self._find(skill.skill_id)
+        if source is None:
+            deferred = await self._registry_step(
+                self._registry.put(skill), skill.skill_id, skill, previous
+            )
+            self._mark_index_dirty()
+            if deferred is not None:
+                raise deferred
+            return
         current = await self._current_document(source, skill.skill_id, previous)
         change = self._save_request(skill, current)
         await _change_document(source, change, current)
         try:
-            deferred = await self._registry_step(self._registry.put(skill), skill.skill_id, skill)
+            deferred = await self._registry_step(
+                self._registry.put(skill), skill.skill_id, skill, previous
+            )
         except SkillRollbackError:
             raise
         except (Exception, asyncio.CancelledError) as error:
@@ -1012,6 +974,7 @@ class SkillManager:
             ),
             skill_id,
             current,
+            previous,
         )
         self._mark_index_dirty()
         if source is not None and change is not None:
@@ -1051,7 +1014,9 @@ class SkillManager:
                 stored[1],
             )
         try:
-            deferred = await self._registry_step(self._registry.remove(skill), skill.skill_id, None)
+            deferred = await self._registry_step(
+                self._registry.remove(skill), skill.skill_id, None, skill
+            )
         except SkillRollbackError:
             raise
         except (Exception, asyncio.CancelledError) as error:
@@ -1107,25 +1072,41 @@ class SkillManager:
         return request
 
     async def _registry_step(
-        self, step: Awaitable[None], skill_id: str, applied: Skill | None
+        self,
+        step: Awaitable[None],
+        skill_id: str,
+        applied: Skill | None,
+        previous: Skill | None,
     ) -> asyncio.CancelledError | None:
-        """Await a registry write; if it fails but was applied, complete the mutation.
+        """Await a registry write; when it fails, re-read the registry to learn its outcome.
+
+        The stored revision decides: ``applied`` means the write committed
+        despite the error and the mutation completes; ``previous`` means it
+        was not applied and the error is raised for the caller to compensate;
+        anything else means another writer changed the Skill meanwhile.
 
         Returns:
             The cancellation raised by an applied write, delivered once the
             mutation is complete, or None.
 
         Raises:
+            SkillConflictError: If another writer changed the Skill meanwhile.
             SkillRollbackError: If the outcome of a failed write cannot be read.
         """
         try:
             await step
         except (Exception, asyncio.CancelledError) as error:
+            # Whatever the outcome, the discovery index may no longer match the registry.
+            self._mark_index_dirty()
             try:
                 stored = await self._find(skill_id)
             except Exception as failure:
                 raise _rollback_error(error, failure) from None
             if stored != applied:
+                if stored != previous:
+                    raise SkillConflictError(
+                        f"Skill {skill_id!r} changed concurrently while its registry write failed"
+                    ) from error
                 raise
             logger.warning(
                 "skill_registry_write_applied_despite_error",
@@ -1138,7 +1119,7 @@ class SkillManager:
         self, request: ApproveSkillRequest | RejectSkillRequest, *, approve: bool
     ) -> Skill:
         operation = "approve_skill" if approve else "reject_skill"
-        async with self._operation(), self._evidence_run(operation, request) as evidence:
+        async with self._lifecycle.operation(), self._evidence_run(operation, request) as evidence:
             await self._ensure_loaded()
             async with self._mutation_lock:
                 updated, replayed = await run_to_completion(
@@ -1468,6 +1449,12 @@ class SkillManager:
     async def _load_sources(self) -> set[str]:
         """Reload every source; one broken source never hides the Skills of the others.
 
+        The documents read are recorded as evidence before the catalog
+        changes; once every source is reconciled, the outcome of each source
+        is recorded too: what was accepted, kept, removed and rejected, and
+        why. If an outcome cannot be recorded, the load is not marked done
+        and the next operation reloads and records it again.
+
         Returns:
             The public ``source_errors`` keys of the failures.
         """
@@ -1479,7 +1466,7 @@ class SkillManager:
             await evidence.record(
                 evidence_type=EvidenceType.STATE,
                 decision_type=DecisionType.CUSTOM,
-                summary=f"load {documents} documents from {len(self._sources)} sources",
+                summary=f"read {documents} documents from {len(self._sources)} sources",
                 metadata={
                     "source_ids": ",".join(self._source_ids),
                     "document_count": documents,
@@ -1487,16 +1474,39 @@ class SkillManager:
                 },
             )
             failed: set[str] = set()
+            outcomes: list[dict[str, EvidenceValue]] = []
             for source_id, snapshot in zip(self._source_ids, snapshots, strict=True):
                 if isinstance(snapshot, str):
                     self._source_errors[source_id] = snapshot
                     logger.warning("skill_source_load_failed", extra={"source_id": source_id})
                     failed.add(source_id)
+                    outcomes.append(
+                        {"source_id": source_id, "outcome": "failed", "failure": snapshot}
+                    )
                 else:
-                    failed |= await run_to_completion(self._sync_source(source_id, snapshot))
+                    public, outcome = await run_to_completion(
+                        self._sync_source(source_id, snapshot)
+                    )
+                    failed |= public
+                    outcomes.append(outcome)
+            for outcome in outcomes:
+                await evidence.record(
+                    evidence_type=EvidenceType.STATE,
+                    decision_type=DecisionType.CUSTOM,
+                    summary=f"source {outcome['source_id']} {outcome['outcome']}",
+                    metadata=outcome,
+                )
             return failed
 
-    async def _sync_source(self, source_id: str, snapshot: SkillSourceSnapshot) -> set[str]:
+    async def _sync_source(
+        self, source_id: str, snapshot: SkillSourceSnapshot
+    ) -> tuple[set[str], dict[str, EvidenceValue]]:
+        """Reconcile the catalog with one source's documents.
+
+        Returns:
+            The public ``source_errors`` keys of its failures, and its outcome
+            as evidence metadata.
+        """
         trusted = source_id in self._trusted_sources
         prefix = source_id + ":"
         for key in [
@@ -1509,11 +1519,13 @@ class SkillManager:
         failures = {
             locator: reason if trusted else WITHHELD for locator, reason in snapshot.errors.items()
         }
+        rejected = Counter({"unreadable": len(failures)})
         for locator, content in sorted(snapshot.documents.items()):
             try:
                 skill = await self._ingest(source_id, content, claimed=set(current.values()))
             except Exception as error:
-                failures[locator] = _describe(error)
+                failures[locator] = describe(error)
+                rejected[_rejection(error)] += 1
                 continue
             self._owner[skill.skill_id] = source_id
             self._fingerprints[skill.skill_id] = _fingerprint(content)
@@ -1527,11 +1539,24 @@ class SkillManager:
             # Keep the last good revision of a document that is temporarily unreadable.
             if locator in previous and previous[locator] not in current.values():
                 current[locator] = previous[locator]
-        for skill_id in set(previous.values()) - set(current.values()):
+                rejected["retained"] += 1
+        removed = set(previous.values()) - set(current.values())
+        for skill_id in removed:
             await self._drop(skill_id, source_id)
         self._documents[source_id] = current
         self._mark_index_dirty()
-        return public
+        accepted = len(current) - rejected["retained"]
+        outcome: dict[str, EvidenceValue] = {
+            "source_id": source_id,
+            "outcome": "partial" if failures else "loaded",
+            "document_count": len(snapshot.documents) + len(snapshot.errors),
+            "accepted_count": accepted,
+            "retained_count": rejected.pop("retained", 0),
+            "removed_count": len(removed),
+            **{f"{reason}_count": rejected[reason] for reason in _REJECTIONS},
+            "catalog_digest": _catalog_digest(current.values()),
+        }
+        return public, outcome
 
     def _source_id_of(self, source: SkillSource) -> str:
         return next(source_id for source_id, known in self._source_by_id.items() if known is source)
@@ -1598,6 +1623,25 @@ class SkillManager:
                 "skill_observability_failed",
                 extra={"event_name": name, "error_type": type(error).__name__},
             )
+
+
+_REJECTIONS = ("unreadable", "invalid", "conflict", "governance", "failed")
+
+
+def _rejection(error: Exception) -> str:
+    """Classify why a source document was not accepted, for evidence."""
+    if isinstance(error, SkillConflictError):
+        return "conflict"
+    if isinstance(error, SkillValidationError):
+        return "invalid"
+    if isinstance(error, SkillGovernanceError | SkillCreationDisabledError | SkillLifecycleError):
+        return "governance"
+    return "failed"
+
+
+def _catalog_digest(skill_ids: Iterable[str]) -> str:
+    """Return a digest of the Skill IDs a source provides, without their content."""
+    return sha256("\n".join(sorted(set(skill_ids))).encode()).hexdigest()
 
 
 def _load_request(reference: str) -> LoadSkillRequest:
@@ -1682,7 +1726,7 @@ async def _snapshot(source: SkillSource) -> SkillSourceSnapshot | str:
     try:
         return checked_snapshot(await source.load())
     except Exception as error:
-        return _describe(error)
+        return describe(error)
 
 
 async def _change_document(

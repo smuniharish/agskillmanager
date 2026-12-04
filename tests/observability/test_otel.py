@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import traceback
 from datetime import datetime
 
 import pytest
@@ -90,9 +92,12 @@ class Provider:
         self._call("shutdown")
 
 
+WITHHELD = "RuntimeError raised by an injected component or library; its message is withheld"
+
+
 @pytest.mark.parametrize(("owned", "operation"), [(False, "flush"), (True, "shutdown")])
-async def test_aclose_handles_every_provider_once(owned: bool, operation: str) -> None:
-    traces, metrics = Provider("traces", fail=True), Provider("metrics")
+async def test_a_failed_provider_is_retried_alone(owned: bool, operation: str) -> None:
+    traces, metrics = Provider("traces-secret", fail=True), Provider("metrics")
     sink = OpenTelemetrySkillObservabilitySink(
         OpenTelemetrySinkConfig(
             tracer_provider=traces, meter_provider=metrics, owns_providers=owned
@@ -100,11 +105,44 @@ async def test_aclose_handles_every_provider_once(owned: bool, operation: str) -
     )
     with pytest.raises(ExceptionGroup) as caught:
         await sink.aclose()
-    assert [str(error) for error in caught.value.exceptions] == ["traces"]
+    assert [str(error) for error in caught.value.exceptions] == [WITHHELD]
+    assert "traces-secret" not in "".join(traceback.format_exception(caught.value))
     assert traces.calls == metrics.calls == [operation]
-    await sink.aclose()
+    # Events are dropped from the moment closing starts, even if it failed.
     await sink.emit(SkillObservabilityEvent(name="skill.dropped"))
-    assert traces.calls == metrics.calls == [operation]
+    traces.fail = False
+    await sink.aclose()
+    assert (traces.calls, metrics.calls) == ([operation] * 2, [operation])
+    await sink.aclose()
+    assert (traces.calls, metrics.calls) == ([operation] * 2, [operation])
+
+
+async def test_one_provider_for_traces_and_metrics_is_closed_once() -> None:
+    provider = Provider("both")
+    sink = OpenTelemetrySkillObservabilitySink(
+        OpenTelemetrySinkConfig(
+            tracer_provider=provider, meter_provider=provider, owns_providers=True
+        )
+    )
+    await asyncio.gather(sink.aclose(), sink.aclose())
+    assert provider.calls == ["shutdown"]
+
+
+async def test_a_flush_that_times_out_is_a_retryable_failure() -> None:
+    class Slow(Provider):
+        def force_flush(self) -> bool:  # pyrefly: ignore[bad-override]
+            self.calls.append("flush")
+            return len(self.calls) > 1
+
+    provider = Slow("slow")
+    sink = OpenTelemetrySkillObservabilitySink(OpenTelemetrySinkConfig(tracer_provider=provider))
+    with pytest.raises(ExceptionGroup) as caught:
+        await sink.aclose()
+    assert [str(error) for error in caught.value.exceptions] == [
+        "an OpenTelemetry provider did not flush in time"
+    ]
+    await sink.aclose()
+    assert provider.calls == ["flush", "flush"]
 
 
 def test_events_need_aware_timestamps_and_freeze_attributes() -> None:

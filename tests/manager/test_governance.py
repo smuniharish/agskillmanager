@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import traceback
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
@@ -224,7 +225,8 @@ async def test_feedback_failures_abort_the_decision(
     feedback.script.always["submit"] = FeedbackStoreError("store down")
     with pytest.raises(SkillApprovalError, match="approved feedback failed") as approval:
         await manager.approve_skill(ApproveSkillRequest(skill_id=pending.skill_id))
-    assert isinstance(approval.value.__cause__, FeedbackStoreError)
+    assert str(approval.value.__cause__).startswith("FeedbackStoreError raised")
+    assert "store down" not in "".join(traceback.format_exception(approval.value))
     with pytest.raises(SkillRejectionError, match="rejected feedback failed"):
         await manager.reject_skill(RejectSkillRequest(skill_id=pending.skill_id, feedback="No."))
     del feedback.script.always["submit"]

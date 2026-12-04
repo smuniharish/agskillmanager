@@ -7,6 +7,7 @@ error message, and every test checks both stores after the failure.
 from __future__ import annotations
 
 import asyncio
+import traceback
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,6 +15,7 @@ from feedback_manager import ExecutionContext, FeedbackManager, FeedbackStatus, 
 
 from skill_manager import (
     ApproveSkillRequest,
+    DiscoverSkillsRequest,
     InMemorySkillRegistry,
     LoadSkillRequest,
     RegisterSkillRequest,
@@ -36,6 +38,7 @@ from skill_manager import (
     api,
     dump_skill_yaml,
 )
+from skill_manager._redaction import public_error
 from skill_manager.sources import SaveSkillDocumentRequest, StoredSkillDocument
 from tests.helpers import FlakyFeedback, FlakyRegistry, MemorySource, make_skill
 
@@ -101,11 +104,16 @@ async def harness() -> AsyncIterator[Harness]:
     await harness.feedback.aclose()
 
 
-def assert_withheld(error: BaseException, cause: type[BaseException]) -> None:
-    """Assert a sanitized error: no secret in its message, the original chained."""
-    assert SECRET not in str(error)
-    assert "withheld" in str(error)
-    assert isinstance(error.__cause__, cause)
+def rendered(error: BaseException) -> str:
+    """Return everything a caller can print about ``error``, chain and members included."""
+    return "".join(traceback.format_exception(error)) + repr(error) + repr(error.args)
+
+
+def assert_withheld(error: BaseException, original: type[BaseException]) -> None:
+    """Assert a sanitized error: the original type is named, no secret appears anywhere."""
+    text = rendered(error)
+    assert SECRET not in text
+    assert f"{original.__name__} raised by an injected component or library" in text
 
 
 def revised(skill: Skill) -> Skill:
@@ -169,7 +177,8 @@ async def test_an_unreadable_registry_outcome_is_a_rollback_error(harness: Harne
     harness.registry.script.fail("get", None, RuntimeError(SECRET))
     with pytest.raises(SkillRollbackError) as caught:
         await harness.register(skill)
-    assert [type(error.__cause__) for error in caught.value.exceptions] == [OSError, RuntimeError]
+    assert_withheld(caught.value.exceptions[0], OSError)
+    assert_withheld(caught.value.exceptions[1], RuntimeError)
 
 
 async def test_a_document_changed_outside_the_manager_is_a_conflict(harness: Harness) -> None:
@@ -361,7 +370,8 @@ async def test_a_failed_decision_rollback_is_a_rollback_error(harness: Harness) 
     harness.registry.script.fail("replace_lifecycle", None, RuntimeError(SECRET))
     with pytest.raises(SkillRollbackError) as caught:
         await harness.reject(pending)
-    assert [type(error.__cause__) for error in caught.value.exceptions] == [OSError, RuntimeError]
+    assert_withheld(caught.value.exceptions[0], OSError)
+    assert_withheld(caught.value.exceptions[1], RuntimeError)
 
     # The reverse compare-and-swap failed, so the registry keeps the rejection.
     stored = await harness.stored(pending.skill_id)
@@ -391,6 +401,7 @@ async def test_an_event_for_a_superseded_revision_is_cancelled(harness: Harness)
     release.set()
     with pytest.raises(SkillApprovalError) as caught:
         await decision
+    assert caught.value.__cause__ is not None
     assert isinstance(caught.value.__cause__, SkillConflictError)
     assert await harness.events() == [FeedbackStatus.CANCELLED]
 
@@ -547,6 +558,53 @@ async def test_a_failed_removal_without_a_source_keeps_the_registry() -> None:
         assert await registry.inner.get(SkillRef(skill_id=skill.skill_id)) == skill
 
 
+async def test_a_registry_write_without_a_source_is_reconciled() -> None:
+    registry = FlakyRegistry()
+    async with SkillManager(SkillManagerSetup(registry=registry)) as manager:
+        # Committed, then raised: the registration completes and is discoverable.
+        applied = make_skill("applied")
+        registry.script.fail("put:after", boom())
+        assert await manager.register_skill(RegisterSkillRequest(skill=applied)) == applied
+        found = await manager.discover(DiscoverSkillsRequest(query=""))
+        assert [skill.skill_id for skill in found] == [applied.skill_id]
+
+        # Refused without being applied: the error is raised, nothing is stored.
+        refused = make_skill("refused")
+        registry.script.fail("put", boom())
+        with pytest.raises(SkillManagerError) as caught:
+            await manager.register_skill(RegisterSkillRequest(skill=refused))
+        assert_withheld(caught.value, OSError)
+        assert await registry.inner.all(SkillQuery()) == (applied,)
+
+        # The outcome cannot be read back: both failures are reported.
+        unknown = make_skill("unknown")
+        registry.script.fail("put", boom())
+        registry.script.fail("get", None, RuntimeError(SECRET))
+        with pytest.raises(SkillRollbackError) as rolled:
+            await manager.register_skill(RegisterSkillRequest(skill=unknown))
+        assert_withheld(rolled.value.exceptions[0], OSError)
+        assert_withheld(rolled.value.exceptions[1], RuntimeError)
+
+
+async def test_a_concurrent_change_during_a_failed_registry_write_is_a_conflict(
+    harness: Harness,
+) -> None:
+    skill = await harness.register(make_skill())
+    reached, release = harness.registry.script.pause("put")
+    harness.registry.script.fail("put", boom())
+    task = asyncio.create_task(harness.register(revised(skill)))
+    await reached.wait()
+    newer = skill.replace(revision=3, instructions=("Newer.",))
+    await harness.registry.inner.put(newer)
+    release.set()
+    with pytest.raises(SkillConflictError, match="changed concurrently") as caught:
+        await task
+    assert SECRET not in rendered(caught.value)
+    # The document is restored; the concurrent registry revision is kept.
+    assert harness.source.documents == {skill.skill_id: dump_skill_yaml(skill)}
+    assert await harness.stored(skill.skill_id) == newer
+
+
 async def test_a_removal_with_an_unreadable_outcome_is_a_rollback_error(harness: Harness) -> None:
     skill = await harness.register(make_skill())
     harness.registry.script.fail("remove", boom())
@@ -598,7 +656,7 @@ async def test_an_unverifiable_replay_is_reported(harness: Harness) -> None:
 async def test_only_errors_raised_by_the_package_keep_their_message() -> None:
     # Constructed, never raised by package code: the message is withheld.
     constructed = SkillConflictError(f"copied from {SECRET}")
-    assert_withheld(api._sanitize(constructed), SkillConflictError)
+    assert_withheld(public_error(constructed), SkillConflictError)
 
     async def refused() -> None:
         SaveSkillDocumentRequest(
@@ -608,7 +666,7 @@ async def test_only_errors_raised_by_the_package_keep_their_message() -> None:
     # A group of package errors, one of them a wrapped cancellation, is kept as is.
     with pytest.raises(SkillRollbackError) as caught:
         await api._undo(asyncio.CancelledError(), refused())
-    assert api._sanitize(caught.value) is caught.value
+    assert public_error(caught.value) is caught.value
 
 
 # Concurrency and shutdown
@@ -701,7 +759,10 @@ async def test_aclose_releases_every_owned_resource(monkeypatch: pytest.MonkeyPa
         "InMemorySkillRegistry",
         "RetrievalLoomDiscoveryProvider",
     ]
-    assert sorted(str(error.__cause__) for error in caught.value.exceptions) == sorted(broken)
+    assert (
+        sorted(str(error) for error in caught.value.exceptions)
+        == ["RuntimeError raised by an injected component or library; its message is withheld"] * 2
+    )
     assert not any("Registry" in str(error) for error in caught.value.exceptions)
     with pytest.raises(SkillManagerClosedError):
         await manager.list_skills(SkillQuery())
@@ -711,3 +772,65 @@ async def test_aclose_releases_every_owned_resource(monkeypatch: pytest.MonkeyPa
     assert sorted(closed[3:]) == ["InMemorySkillRegistry", "RetrievalLoomDiscoveryProvider"]
     await manager.aclose()
     assert len(closed) == 5
+
+
+async def test_a_cancelled_release_still_attempts_every_owned_resource(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed: list[str] = []
+    entered = asyncio.Event()
+
+    async def close(self: object) -> None:
+        name = type(self).__name__
+        closed.append(name)
+        if name == "RetrievalLoomDiscoveryProvider" and not entered.is_set():
+            entered.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(RetrievalLoomDiscoveryProvider, "aclose", close)
+    monkeypatch.setattr(FeedbackManager, "aclose", close)
+    monkeypatch.setattr(InMemorySkillRegistry, "aclose", close)
+    manager = SkillManager()
+    closer = asyncio.create_task(manager.aclose())
+    await entered.wait()
+    # The event loop shutting down cancels the shared cleanup itself.
+    cleanup = manager._lifecycle._cleanup
+    assert cleanup is not None
+    cleanup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closer
+    assert closed == ["RetrievalLoomDiscoveryProvider", "FeedbackManager", "InMemorySkillRegistry"]
+    # Only the interrupted resource is retried.
+    await manager.aclose()
+    assert closed[3:] == ["RetrievalLoomDiscoveryProvider"]
+
+
+async def test_a_resource_cancelling_its_own_release_is_a_retryable_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts: list[int] = []
+
+    async def close(_: object) -> None:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(FeedbackManager, "aclose", close)
+    manager = SkillManager()
+    with pytest.raises(ExceptionGroup) as caught:
+        await manager.aclose()
+    assert [str(error) for error in caught.value.exceptions] == [
+        "releasing a resource was cancelled"
+    ]
+    await manager.aclose()
+    assert len(attempts) == 2
+
+
+async def test_a_registry_write_without_a_source_that_raises_cancellation_completes() -> None:
+    registry = FlakyRegistry()
+    async with SkillManager(SkillManagerSetup(registry=registry)) as manager:
+        skill = make_skill()
+        registry.script.fail("put:after", asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await manager.register_skill(RegisterSkillRequest(skill=skill))
+        assert await registry.inner.all(SkillQuery()) == (skill,)

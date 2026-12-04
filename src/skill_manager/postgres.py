@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from skill_manager._optional import optional_import
+from skill_manager._redaction import public
 from skill_manager._types import SourceId, version_key
 from skill_manager.errors import (
     SkillConflictError,
@@ -120,10 +121,10 @@ async def _borrow(
     try:
         async with pool.connection() as connection:
             yield connection
-    except _psycopg.errors.UniqueViolation as error:
-        raise SkillConflictError(conflict) from error
+    except _psycopg.errors.UniqueViolation:
+        raise SkillConflictError(conflict) from None
     except _psycopg.Error as error:
-        raise SkillSourceError(f"{message}: {type(error).__name__}") from error
+        raise SkillSourceError(f"{message}: {type(error).__name__}") from None
 
 
 class _PoolOwner:
@@ -131,6 +132,7 @@ class _PoolOwner:
         self._pool: AsyncConnectionPool[Any] = config.pool
         self._owns_pool = config.owns_pool
 
+    @public
     async def aclose(self) -> None:
         """Close the pool when this object owns it; closing again does nothing."""
         if self._owns_pool and not self._pool.closed:
@@ -176,6 +178,7 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
         """Return the configured source identifier."""
         return self._source_id
 
+    @public
     async def ensure_schema(self) -> None:
         """Create the document table if it does not exist."""
         async with (
@@ -194,6 +197,7 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
                 )
             )
 
+    @public
     async def load(self) -> SkillSourceSnapshot:
         """Return every document of this source, keyed by Skill ID."""
         rows = await self._execute(
@@ -214,6 +218,7 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
             errors={key: too_large for key, document in rows if document is None},
         )
 
+    @public
     async def read(self, ref: SkillRef) -> str | None:
         """Return the document of ``ref.skill_id``, or None if there is none."""
         rows = await self._execute(
@@ -232,6 +237,7 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
             )
         return rows[0][0]
 
+    @public
     async def save(self, request: SaveSkillDocumentRequest) -> None:
         """Insert or replace the document in one transaction if the stored one is expected."""
         self._limits.check_size(request)
@@ -258,6 +264,7 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
                 self._sql(query), (request.document, self._source_id, request.skill_id)
             )
 
+    @public
     async def delete(self, request: DeleteSkillDocumentRequest) -> None:
         """Delete the document in one transaction if it is the expected one."""
         async with self._locked(f"cannot delete Skill {request.skill_id!r}") as connection:
@@ -336,6 +343,7 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
         self._active_index = _sql.Identifier(f"sm_active_v2_{digest}")
         self._legacy_index = _sql.Identifier(f"sm_active_{digest}")
 
+    @public
     async def ensure_schema(self) -> None:
         """Create the catalog table and its indexes, upgrading a 2.x table in place.
 
@@ -412,6 +420,7 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
             " remove or reject the others, and call ensure_schema again"
         )
 
+    @public
     async def put(self, skill: Skill) -> None:
         """Insert, upgrade or idempotently rewrite one Skill."""
         async with self._connection() as connection, connection.transaction():
@@ -441,11 +450,13 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
             if await cursor.fetchone() is None:
                 raise SkillConflictError(f"Skill {skill.skill_id!r} changed concurrently")
 
+    @public
     async def check_put(self, skill: Skill) -> None:
         """Validate a write without applying it."""
         async with self._connection() as connection:
             await self._check(connection, skill, lock=False)
 
+    @public
     async def get(self, ref: SkillRef) -> Skill:
         """Return a Skill by ID."""
         rows = await self._fetch(
@@ -455,6 +466,7 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
             raise SkillNotFoundError(f"Skill {ref.skill_id!r} was not found")
         return Skill.model_validate(rows[0][0])
 
+    @public
     async def by_name(self, lookup: SkillLookup) -> Skill:
         """Return the active Skill with a name and optional exact version."""
         key = None if lookup.version is None else version_key(lookup.version)
@@ -469,6 +481,7 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
             )
         return _latest(Skill.model_validate(row[0]) for row in rows)
 
+    @public
     async def all(self, query: SkillQuery) -> tuple[Skill, ...]:
         """Return every Skill matching ``query``, filtered inside PostgreSQL and sorted by ID."""
         states = None if query.states is None else [s.value for s in query.states]
@@ -481,6 +494,7 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
         )
         return tuple(Skill.model_validate(row[0]) for row in rows)
 
+    @public
     async def remove(self, skill: Skill) -> None:
         """Remove ``skill`` if it is still the stored revision."""
         async with self._connection() as connection, connection.transaction():
@@ -491,6 +505,7 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
             if await cursor.fetchone() is None:
                 await self._missing_or_conflict(connection, skill.skill_id)
 
+    @public
     async def replace_lifecycle(self, transition: LifecycleTransition) -> None:
         """Store the new lifecycle if the previous revision is still stored."""
         current = transition.current

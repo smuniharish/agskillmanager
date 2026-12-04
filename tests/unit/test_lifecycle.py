@@ -114,6 +114,95 @@ async def test_cancelling_a_close_during_cleanup_waits_for_it_and_keeps_its_fail
     assert life.state is LifecycleState.FAILED
 
 
+async def test_a_fast_failure_is_shared_with_a_caller_that_arrives_before_it_is_seen() -> None:
+    life, attempts, failed = lifecycle(), [], asyncio.Event()
+
+    async def cleanup() -> None:
+        attempts.append(1)
+        failed.set()
+        raise RuntimeError("engine")
+
+    first = asyncio.create_task(life.close(cleanup))
+    await failed.wait()
+    # The attempt has failed, but no caller has received the failure yet.
+    second = asyncio.create_task(life.close(cleanup))
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert [str(result) for result in results] == ["engine", "engine"]
+    assert len(attempts) == 1
+    # Once the failure was delivered, the next call retries.
+    with pytest.raises(RuntimeError):
+        await life.close(cleanup)
+    assert len(attempts) == 2
+
+
+async def test_concurrent_closes_share_a_slow_failure() -> None:
+    life, attempts, release = lifecycle(), [], asyncio.Event()
+
+    async def cleanup() -> None:
+        attempts.append(1)
+        await release.wait()
+        raise RuntimeError("engine")
+
+    closers = [asyncio.create_task(life.close(cleanup)) for _ in range(3)]
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(*closers, return_exceptions=True)
+    assert [str(result) for result in results] == ["engine"] * 3
+    assert len(attempts) == 1
+
+
+async def test_a_cancelled_caller_does_not_abandon_the_close_of_others() -> None:
+    life, entered, finish = lifecycle(), asyncio.Event(), asyncio.Event()
+    released = []
+
+    async def work() -> None:
+        async with life.operation():
+            entered.set()
+            await finish.wait()
+
+    async def cleanup() -> None:
+        released.append(True)
+
+    worker = asyncio.create_task(work())
+    await entered.wait()
+    closers = [asyncio.create_task(life.close(cleanup)) for _ in range(3)]
+    await asyncio.sleep(0)
+    closers[0].cancel()
+    closers[1].cancel()
+    for closer in closers[:2]:
+        with pytest.raises(asyncio.CancelledError):
+            await closer
+    assert life.state is LifecycleState.CLOSING
+    finish.set()
+    await asyncio.gather(worker, closers[2])
+    assert (life.state, released) == (LifecycleState.CLOSED, [True])
+
+
+async def test_cancelling_every_caller_abandons_the_close() -> None:
+    life, entered = lifecycle(), asyncio.Event()
+
+    async def work() -> None:
+        async with life.operation():
+            entered.set()
+            await asyncio.Event().wait()
+
+    async def cleanup() -> None:
+        raise AssertionError
+
+    worker = asyncio.create_task(work())
+    await entered.wait()
+    closers = [asyncio.create_task(life.close(cleanup)) for _ in range(2)]
+    await asyncio.sleep(0)
+    for closer in closers:
+        closer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closer
+    assert life.state is LifecycleState.FAILED
+    worker.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await worker
+
+
 async def test_concurrent_manager_closes_share_one_shutdown() -> None:
     manager = SkillManager()
     await manager.list_skills(SkillQuery())

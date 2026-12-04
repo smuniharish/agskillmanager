@@ -53,7 +53,7 @@ source during a refresh) are serialized by one mutation lock and run in their ow
 task. Cancelling the caller does not stop a
 mutation half-way: it runs to completion (committing or compensating), and then
 `asyncio.CancelledError` is re-raised to the caller, with any failure of the
-operation chained as its cause. A cancelled call may therefore still have taken
+operation chained (sanitized) as its cause. A cancelled call may therefore still have taken
 effect; read the catalog to find out.
 
 ## Closing
@@ -74,11 +74,18 @@ stateDiagram-v2
   (`SkillDiscoveryError` for the provider); this never reverts, even after a
   failed close.
 - `aclose()` waits for in-flight operations, then releases owned resources.
-  Concurrent `aclose()` calls share one shutdown and see the same outcome.
-- If the caller is cancelled while still waiting for operations, nothing has been
-  released: the lifecycle becomes `FAILED` and a later `aclose()` finishes it. Once
-  releasing has started, it runs to completion and the cancellation is re-raised
-  afterwards, so owned resources are never left half-closed.
+  Concurrent `aclose()` calls share one shutdown and see the same outcome, even
+  when it fails at once: a failed attempt is retried only by an `aclose()` made
+  after a caller has received the failure.
+- A cancelled caller that is still waiting for operations leaves at once; the
+  shutdown goes on for the other callers. If it was the last caller, nothing has
+  been released: the lifecycle becomes `FAILED` and a later `aclose()` finishes
+  it. Once releasing has started, no caller can cancel it: it runs to completion
+  and the cancellation is re-raised afterwards, so owned resources are never
+  left half-closed.
+- Every owned resource is attempted even when another fails, is cancelled, or
+  the shutdown task itself is cancelled (for example by the event loop shutting
+  down, in which case the cancellation is re-raised once all were attempted).
 - Release failures are sanitized and raised together as an `ExceptionGroup`. A
   later `aclose()` retries only the resources that failed; released ones are
   never closed twice. Injected resources are never closed.
@@ -102,10 +109,12 @@ by this package are kept. Errors raised by injected components (sources,
 registries, providers, feedback stores) and third-party libraries may carry
 DSNs, tokens or other secrets, so they are replaced by an error of the same
 category (`SkillSourceError`, `SkillDiscoveryError`, ..., or `SkillManagerError`)
-whose message names only the original type. The original is chained as
-`__cause__` for secure, internal diagnostics; never log it where untrusted users
-can read it. `source_errors`, `observability_errors` and events hold type names
-only.
+whose message names only the original type. The `__cause__`/`__context__`
+chain and exception-group members are sanitized the same way, so the raised
+error and its formatted traceback carry the category, operation and type names
+but no foreign message. To diagnose an injected component, log inside it, where
+its own secrets are under its control. `source_errors`, `observability_errors`
+and events hold type names only.
 
 `source_errors` is keyed `"source_id:locator"`. Locators and reasons of the
 package's own sources are kept. For custom sources, which may put DSNs or

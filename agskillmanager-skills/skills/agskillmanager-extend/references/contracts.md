@@ -45,5 +45,8 @@ revalidated by the manager (also `model_construct`-built ones); a registry must
 answer exactly the requested Skill, ID-ordered and without duplicates. Never put
 secrets in locators or error text: they are withheld from `source_errors` anyway.
 
-Use explicit ownership and backend-specific chained exceptions. Database adapters
+Use explicit ownership and backend-specific chained exceptions. The manager
+withholds the messages of a custom component's errors and of their whole
+`__cause__`/`__context__` chain from callers, so log diagnostics inside the adapter.
+Database adapters
 must preserve atomicity and concurrent-write guarantees, not merely pass sequential tests.
