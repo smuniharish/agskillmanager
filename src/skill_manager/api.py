@@ -7,6 +7,8 @@ import logging
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Self
 from uuid import UUID
@@ -18,7 +20,6 @@ from feedback_manager import (
     FeedbackEvent,
     FeedbackIdRequest,
     FeedbackManager,
-    FeedbackManagerError,
     FeedbackQuery,
     FeedbackSource,
     FeedbackStatus,
@@ -37,6 +38,7 @@ from refresh_engine import (
     TriggerSource,
 )
 
+from skill_manager import errors as _errors
 from skill_manager._async import run_to_completion
 from skill_manager._frozen import thaw
 from skill_manager._types import new_skill_id
@@ -49,6 +51,7 @@ from skill_manager.errors import (
     SkillBundleError,
     SkillConflictError,
     SkillCreationDisabledError,
+    SkillDependencyCycleError,
     SkillDiscoveryError,
     SkillGenerationError,
     SkillGovernanceError,
@@ -59,6 +62,7 @@ from skill_manager.errors import (
     SkillRejectionError,
     SkillRollbackError,
     SkillSourceError,
+    SkillSourceLimitError,
     SkillValidationError,
 )
 from skill_manager.generation import SkillFeedback, SkillGenerationRequest
@@ -95,10 +99,15 @@ from skill_manager.requests import (
     SkillYamlDocument,
 )
 from skill_manager.resolution import _resolve
-from skill_manager.validation import _summarize, parse_skill_yaml
+from skill_manager.sources import (
+    DeleteSkillDocumentRequest,
+    SaveSkillDocumentRequest,
+    SourceLimits,
+)
+from skill_manager.validation import _summarize, dump_skill_yaml, parse_skill_yaml
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
 
     from skill_manager.sources import SkillSource, SkillSourceSnapshot
 
@@ -107,9 +116,13 @@ _SKILL_TARGET = FeedbackTargetType("skill")
 _NO_FILTERS = SkillDiscoveryFilters()
 _ACTIVE = SkillQuery(states=frozenset({SkillLifecycleState.ACTIVE}))
 _PENDING = SkillLifecycleState.PENDING_APPROVAL
+_OPEN = frozenset({FeedbackStatus.RECEIVED, FeedbackStatus.ACKNOWLEDGED, FeedbackStatus.HANDLED})
 _RESOLVED = frozenset({FeedbackStatus.RESOLVED})
-# A freshly submitted decision; a replayed idempotency key may return a later state.
-_UNREVIEWED = frozenset({FeedbackStatus.CREATED, FeedbackStatus.RECEIVED})
+_REJECTED = frozenset({FeedbackStatus.REJECTED})
+# The terminal status that records each decision.
+_CLOSED = {True: FeedbackStatus.RESOLVED, False: FeedbackStatus.REJECTED}
+# Open decision events searched when a decision is retried without an idempotency key.
+_OPEN_EVENT_LIMIT = 100
 # Lifecycle changes a reloaded document may apply to the stored revision.
 _ADVANCES = frozenset(
     {
@@ -117,11 +130,71 @@ _ADVANCES = frozenset(
         (_PENDING, SkillLifecycleState.REJECTED),
     }
 )
+# Failures a source raises before changing anything, so there is nothing to restore.
+_REFUSED = (SkillConflictError, SkillSourceLimitError)
+_PACKAGE = Path(__file__).resolve().parent
+# Contract test helpers run inside the package but raise on behalf of injected components.
+_CONTRACTS = _PACKAGE / "testing.py"
+# Package error classes whose constructor takes one message.
+_CATEGORIES = tuple(
+    cls
+    for cls in vars(_errors).values()
+    if isinstance(cls, type)
+    and issubclass(cls, SkillManagerError)
+    and cls not in {SkillRollbackError, SkillDependencyCycleError}
+)
 
 
-def _describe(error: Exception) -> str:
-    """Return a caller-safe description: package messages are sanitized, others are not."""
-    return str(error) if isinstance(error, SkillManagerError) else type(error).__name__
+def _trusted(error: BaseException) -> bool:
+    """Return whether ``error`` was raised by Skill Manager code, so its message is safe.
+
+    Messages raised by this package never include secrets or input values.
+    Messages of injected collaborators and third-party libraries may.
+    """
+    frame = error.__traceback__
+    if frame is None:
+        return False
+    while frame.tb_next is not None:
+        frame = frame.tb_next
+    filename = Path(frame.tb_frame.f_code.co_filename).resolve()
+    return filename.is_relative_to(_PACKAGE) and filename != _CONTRACTS
+
+
+def _describe(error: BaseException) -> str:
+    """Return a caller-safe description: the message of package errors, else the type."""
+    if isinstance(error, SkillManagerError) and _trusted(error):
+        return str(error)
+    return type(error).__name__
+
+
+def _sanitize(error: Exception) -> Exception:
+    """Return ``error`` if its message is safe, else an error of the same category without it.
+
+    The category is the nearest Skill Manager error class in the error's
+    hierarchy, `SkillManagerError` for foreign errors. The original is chained
+    as ``__cause__``, so diagnostics keep the full failure. The members of a
+    `SkillRollbackError` are sanitized one by one.
+    """
+    if isinstance(error, SkillRollbackError):
+        # Members this package grouped without raising them, such as a wrapped
+        # cancellation, have no traceback; they are trusted only in a trusted group.
+        own = _trusted(error)
+        members = [
+            member if own and member.__traceback__ is None else _sanitize(member)
+            for member in error.exceptions
+        ]
+        if all(new is old for new, old in zip(members, error.exceptions, strict=True)):
+            return error
+        return SkillRollbackError(error.message, members)
+    if isinstance(error, SkillManagerError) and _trusted(error):
+        return error
+    category = next((cls for cls in type(error).__mro__ if cls in _CATEGORIES), SkillManagerError)
+    safe = category(
+        f"{type(error).__name__} raised by an injected component;"
+        " its message is withheld and the error is chained as __cause__"
+    )
+    safe.__cause__ = error
+    return safe
 
 
 class SkillManager:
@@ -134,10 +207,26 @@ class SkillManager:
     every operation takes one validated request object.
 
     Mutations of one manager are serialized and run to completion even when
-    the caller is cancelled: a change that reaches the source and the registry
-    is either applied to both or rolled back. Registry writes are
-    compare-and-swap operations, so managers in different processes sharing
-    one registry never overwrite each other's decisions.
+    the caller is cancelled. Registration, generation and removal write the
+    Skill's source document, then the registry; approval and rejection
+    compare-and-swap the registry, then write the document. The two stores
+    are independent, so this is not an atomic transaction but a compensated
+    one. A failure restores the exact previous state of the step already
+    taken, and a registry write that failed yet was applied is completed
+    instead. When a restore fails too, `SkillRollbackError` carries both
+    failures.
+
+    Several managers, in any process, may share sources and a registry.
+    Source writes are conditional on the document this manager read, under a
+    lock of the source (a file lock, or a PostgreSQL advisory lock), and
+    registry writes are compare-and-swap operations, so a stale manager
+    raises `SkillConflictError` instead of overwriting newer work; `refresh`
+    then reloads the sources. Locks are never nested: the manager's own
+    mutation lock is taken first, then each store's lock for one call.
+
+    Errors raised to callers are sanitized: messages of injected components
+    and third-party libraries are withheld, the error category is kept, and
+    the original error is chained as ``__cause__`` for diagnostics.
 
     Use it as an async context manager, or call `aclose` when done:
 
@@ -184,6 +273,8 @@ class SkillManager:
         self._source_errors: dict[str, str] = {}
         self._owner: dict[str, str] = {}
         self._documents: dict[str, dict[str, str]] = {}
+        # Fingerprint of the document this manager last read or wrote, per Skill ID.
+        self._fingerprints: dict[str, str] = {}
         self._mutation_lock = asyncio.Lock()
         self._reindex_lock = asyncio.Lock()
         self._scheduler_lock = asyncio.Lock()
@@ -341,6 +432,8 @@ class SkillManager:
             if not isinstance(candidate, Skill):
                 raise SkillGenerationError(f"{type(generator).__name__} did not return a Skill")
             try:
+                # A generator may build models with model_construct; validate everything.
+                candidate = Skill.model_validate(candidate)
                 candidate = candidate.replace(
                     skill_id=new_skill_id(),
                     revision=parent.revision + 1 if parent is not None else 1,
@@ -377,9 +470,12 @@ class SkillManager:
         """Record a human approval and activate a ``PENDING_APPROVAL`` Skill.
 
         The approval event is bound to the Skill ID, revision and content
-        digest. It is submitted to feedback-manager, the active revision is
-        persisted, and only then is the event resolved; if resolving fails,
-        the Skill returns to ``PENDING_APPROVAL``.
+        digest. It is submitted to feedback-manager and marked handled, the
+        active revision is persisted, and only then is the event resolved; if
+        resolving fails, the Skill returns to ``PENDING_APPROVAL``. Every step
+        is resumable: a retry continues the open event of an identical
+        decision instead of submitting another, and a retry with the same
+        ``idempotency_key`` after success returns the approved Skill.
 
         Raises:
             SkillLifecycleError: If the Skill is not pending.
@@ -393,7 +489,8 @@ class SkillManager:
         """Record a human rejection and retain the ``REJECTED`` revision for audit.
 
         The ``feedback`` text is later passed to a `SkillGenerator` through
-        `generate_skill` with ``parent_skill_id``.
+        `generate_skill` with ``parent_skill_id``. Retries resume a partial
+        rejection the same way `approve_skill` does.
 
         Raises:
             SkillLifecycleError: If the Skill is not pending.
@@ -603,12 +700,18 @@ class SkillManager:
 
     @asynccontextmanager
     async def _operation(self) -> AsyncGenerator[None]:
+        """Track a public operation and sanitize the errors it raises to the caller."""
         if self._closing:
             raise SkillManagerClosedError("the SkillManager is closed")
         self._active += 1
         self._idle.clear()
         try:
             yield
+        except Exception as error:
+            safe = _sanitize(error)
+            if safe is error:
+                raise
+            raise safe from error
         finally:
             self._active -= 1
             if not self._active:
@@ -664,7 +767,7 @@ class SkillManager:
         if not isinstance(result, Skill):
             raise SkillValidationError("the Skill validator did not return a Skill")
         try:
-            result = Skill.model_validate(result.model_dump())
+            result = Skill.model_validate(result)
         except ValidationError as error:
             raise SkillValidationError(
                 "the Skill validator returned an invalid Skill: " + _summarize(error)
@@ -695,6 +798,7 @@ class SkillManager:
         if state is SkillLifecycleState.REJECTED:
             if strict:
                 raise SkillLifecycleError("REJECTED revisions are recorded only by reject_skill")
+            await self._verify_rejection(skill)
             return skill
         approved = governance.approval_event_id is not None and await self._approval_is_recorded(
             skill
@@ -716,13 +820,49 @@ class SkillManager:
 
     async def _approval_is_recorded(self, skill: Skill) -> bool:
         """Return whether a resolved human approval covers exactly this revision and content."""
+        event = await self._evidence(skill.governance.approval_event_id or "", "approval")
+        return event is not None and _covers(event, skill, approve=True, statuses=_RESOLVED)
+
+    async def _verify_rejection(self, skill: Skill) -> None:
+        """Check that a loaded ``REJECTED`` revision carries real rejection evidence.
+
+        Raises:
+            SkillGovernanceError: If the event does not record a human rejection
+                of exactly this revision, or is missing or unreadable while
+                ``retain_unverified_rejections`` is off.
+        """
+        event_id = skill.governance.rejection_event_id or ""
         try:
-            event = await self._feedback.get(
-                FeedbackIdRequest(feedback_id=UUID(skill.governance.approval_event_id))
-            )
-        except FeedbackManagerError as error:
-            raise SkillGovernanceError("approval evidence could not be verified") from error
-        return event is not None and _covers(event, skill, approve=True)
+            event = await self._evidence(event_id, "rejection")
+        except SkillGovernanceError:
+            if not self._config.retain_unverified_rejections:
+                raise
+            event, reason = None, "unavailable"
+        else:
+            reason = "missing"
+        if event is not None:
+            if not _covers(event, skill, approve=False, statuses=_REJECTED) or (
+                event.payload.get("reviewer") != skill.governance.reviewer
+            ):
+                raise SkillGovernanceError("the rejection event does not cover this Skill revision")
+            return
+        if not self._config.retain_unverified_rejections:
+            raise SkillGovernanceError("the rejection event of this Skill is not recorded")
+        logger.warning(
+            "skill_rejection_unverified", extra={"skill_id": skill.skill_id, "reason": reason}
+        )
+        await self._emit(
+            "skill.rejection.unverified",
+            skill_id=skill.skill_id,
+            feedback_id=event_id,
+            reason=reason,
+        )
+
+    async def _evidence(self, event_id: str, kind: str) -> FeedbackEvent | None:
+        try:
+            return await self._feedback.get(FeedbackIdRequest(feedback_id=UUID(event_id)))
+        except Exception as error:
+            raise SkillGovernanceError(f"{kind} evidence could not be verified") from error
 
     def _target_source(self, skill_id: str, source_id: str | None) -> SkillSource | None:
         owner = self._owner.get(skill_id)
@@ -737,57 +877,168 @@ class SkillManager:
         except KeyError:
             raise SkillSourceError(f"unknown Skill source {source_id!r}") from None
 
+    # Mutations write the source document first and the registry second, each
+    # under its own lock or transaction; neither lock is held across the other
+    # store. A failure restores the exact previous document, and a registry
+    # write whose outcome is unknown is re-read: if it was applied, the
+    # mutation completes instead of rolling back.
+
     async def _write(self, skill: Skill, source: SkillSource | None) -> None:
-        previous = await self._find(skill.skill_id)
         await self._registry.check_put(skill)
         if source is None:
             await self._registry.put(skill)
-        else:
-            await source.save(skill)
-            try:
-                await self._registry.put(skill)
-            except Exception as error:
-                restore = previous if self._owner.get(skill.skill_id) == source.source_id else None
-                await _undo(error, _restore_document(source, skill.skill_id, restore))
-                raise
-            self._owner[skill.skill_id] = source.source_id
+            self._mark_index_dirty()
+            return
+        previous = await self._find(skill.skill_id)
+        current = await self._current_document(source, skill.skill_id, previous)
+        change = self._save_request(skill, current)
+        await _change_document(source, change, current)
+        try:
+            deferred = await self._registry_step(self._registry.put(skill), skill.skill_id, skill)
+        except SkillRollbackError:
+            raise
+        except (Exception, asyncio.CancelledError) as error:
+            await _undo(error, _restore_document(source, skill.skill_id, current, change.document))
+            raise
+        self._owner[skill.skill_id] = source.source_id
+        self._fingerprints[skill.skill_id] = _fingerprint(change.document)
         self._mark_index_dirty()
+        if deferred is not None:
+            raise deferred
 
-    async def _transition(self, previous: Skill, current: Skill) -> None:
-        """Compare-and-swap the lifecycle in the registry, then persist it to the source."""
-        await self._registry.replace_lifecycle(
-            LifecycleTransition(previous=previous, current=current)
+    async def _transition(self, previous: Skill, current: Skill) -> asyncio.CancelledError | None:
+        """Compare-and-swap the lifecycle in the registry, then persist it to the source.
+
+        Returns:
+            The cancellation raised by an applied registry write, which the
+            caller delivers once its own steps are complete, or None.
+        """
+        skill_id = current.skill_id
+        source = self._source_by_id.get(self._owner.get(skill_id, ""))
+        document: str | None = None
+        change: SaveSkillDocumentRequest | None = None
+        if source is not None:
+            document = await self._current_document(source, skill_id, previous)
+            change = self._save_request(current, document)
+        deferred = await self._registry_step(
+            self._registry.replace_lifecycle(
+                LifecycleTransition(previous=previous, current=current)
+            ),
+            skill_id,
+            current,
         )
         self._mark_index_dirty()
-        source = self._source_by_id.get(self._owner.get(current.skill_id, ""))
-        if source is None:
-            return
-        try:
-            await source.save(current)
-        except Exception as error:
-            await _undo(
-                error,
-                self._registry.replace_lifecycle(
-                    LifecycleTransition(previous=current, current=previous)
-                ),
-            )
-            raise
+        if source is not None and change is not None:
+            try:
+                await _change_document(source, change, document)
+            except (Exception, asyncio.CancelledError) as error:
+                await _undo(
+                    error,
+                    self._registry.replace_lifecycle(
+                        LifecycleTransition(previous=current, current=previous)
+                    ),
+                )
+                raise
+            self._fingerprints[skill_id] = _fingerprint(change.document)
+        return deferred
 
     async def _remove(self, ref: SkillRef) -> Skill:
         skill = await self._registry.get(ref)
         if skill.lifecycle.state is SkillLifecycleState.REJECTED:
             raise SkillLifecycleError("rejected revisions are retained for auditability")
-        await self._registry.remove(skill)
-        self._mark_index_dirty()
         source = self._source_by_id.get(self._owner.get(skill.skill_id, ""))
+        # The owning source and the exact document deleted from it, if any.
+        stored: tuple[SkillSource, str] | None = None
         if source is not None:
-            try:
-                await source.delete(ref)
-            except Exception as error:
-                await _undo(error, self._registry.put(skill))
-                raise
+            document = await self._current_document(source, skill.skill_id, skill)
+            stored = None if document is None else (source, document)
+        if stored is not None:
+            await _change_document(
+                stored[0],
+                DeleteSkillDocumentRequest(skill_id=skill.skill_id, expected=stored[1]),
+                stored[1],
+            )
+        try:
+            deferred = await self._registry_step(self._registry.remove(skill), skill.skill_id, None)
+        except SkillRollbackError:
+            raise
+        except (Exception, asyncio.CancelledError) as error:
+            if stored is not None:
+                await _undo(error, _restore_document(stored[0], skill.skill_id, stored[1], None))
+            raise
         self._owner.pop(skill.skill_id, None)
+        self._fingerprints.pop(skill.skill_id, None)
+        self._mark_index_dirty()
+        if deferred is not None:
+            raise deferred
         return skill
+
+    async def _current_document(
+        self, source: SkillSource, skill_id: str, stored: Skill | None
+    ) -> str | None:
+        """Return the stored document if this manager may replace it.
+
+        It may when it is the document this manager last read or wrote, or the
+        serialization of the registry revision ``stored``, which a manager
+        sharing the registry wrote.
+
+        Raises:
+            SkillConflictError: If the document changed or disappeared outside
+                the managers sharing the registry; `refresh` reloads it.
+        """
+        document = await source.read(SkillRef(skill_id=skill_id))
+        known = self._fingerprints.get(skill_id)
+        if document is None:
+            if known is None:
+                return None
+            raise SkillConflictError(
+                f"the document of Skill {skill_id!r} was removed outside this manager; call refresh"
+            )
+        if _fingerprint(document) == known or (
+            stored is not None and document == dump_skill_yaml(stored)
+        ):
+            return document
+        raise SkillConflictError(
+            f"the document of Skill {skill_id!r} changed outside this manager; call refresh"
+        )
+
+    def _save_request(self, skill: Skill, current: str | None) -> SaveSkillDocumentRequest:
+        request = SaveSkillDocumentRequest(
+            skill_id=skill.skill_id,
+            document=dump_skill_yaml(skill),
+            expected=current,
+        )
+        # A document the manager could not load again is never written.
+        SourceLimits(max_document_bytes=self._config.max_document_bytes).check_size(request)
+        return request
+
+    async def _registry_step(
+        self, step: Awaitable[None], skill_id: str, applied: Skill | None
+    ) -> asyncio.CancelledError | None:
+        """Await a registry write; if it fails but was applied, complete the mutation.
+
+        Returns:
+            The cancellation raised by an applied write, delivered once the
+            mutation is complete, or None.
+
+        Raises:
+            SkillRollbackError: If the outcome of a failed write cannot be read.
+        """
+        try:
+            await step
+        except (Exception, asyncio.CancelledError) as error:
+            try:
+                stored = await self._find(skill_id)
+            except Exception as failure:
+                raise _rollback_error(error, failure) from None
+            if stored != applied:
+                raise
+            logger.warning(
+                "skill_registry_write_applied_despite_error",
+                extra={"skill_id": skill_id, "error_type": type(error).__name__},
+            )
+            return error if isinstance(error, asyncio.CancelledError) else None
+        return None
 
     async def _decide(
         self, request: ApproveSkillRequest | RejectSkillRequest, *, approve: bool
@@ -795,9 +1046,11 @@ class SkillManager:
         async with self._operation():
             await self._ensure_loaded()
             async with self._mutation_lock:
-                updated, event_id = await run_to_completion(
+                updated, event_id, replayed = await run_to_completion(
                     self._decide_locked(request, approve=approve)
                 )
+            if replayed:
+                return updated
             decision = "approved" if approve else "rejected"
             logger.info(
                 "skill_reviewed", extra={"skill_id": updated.skill_id, "decision": decision}
@@ -815,53 +1068,43 @@ class SkillManager:
                 summary=f"human reviewer {decision} Skill {updated.metadata.name}",
                 skill=updated,
                 feedback_id=event_id,
-                reviewer=request.reviewer or "",
+                reviewer=updated.governance.reviewer or "",
             )
             return updated
 
     async def _decide_locked(
         self, request: ApproveSkillRequest | RejectSkillRequest, *, approve: bool
-    ) -> tuple[Skill, str]:
+    ) -> tuple[Skill, str, bool]:
+        """Record a decision; every step is resumable, so a retry completes a partial one.
+
+        Returns:
+            The decided Skill, the decision event ID, and whether the call
+            replayed a decision that was already complete.
+        """
         failure = SkillApprovalError if approve else SkillRejectionError
         decision = "approved" if approve else "rejected"
-        reason = request.reason if isinstance(request, ApproveSkillRequest) else request.feedback
         skill = await self._registry.get(SkillRef(skill_id=request.skill_id))
         if skill.lifecycle.state is not _PENDING:
-            raise SkillLifecycleError(f"only a PENDING_APPROVAL Skill can be {decision}")
+            event_id = await self._replayed(request, skill, approve=approve)
+            if event_id is None:
+                raise SkillLifecycleError(f"only a PENDING_APPROVAL Skill can be {decision}")
+            return skill, event_id, True
         if approve and skill.provenance.origin is SkillOrigin.AGENT:
             self._require_agent_creation()
         try:
-            event = await self._feedback.submit(
-                SubmitFeedbackRequest(
-                    source=FeedbackSource.HUMAN,
-                    category=FeedbackCategory.APPROVAL if approve else FeedbackCategory.REJECTION,
-                    target=FeedbackTarget(type=_SKILL_TARGET, id=skill.skill_id),
-                    payload={
-                        "decision": decision,
-                        "feedback": reason,
-                        "reviewer": request.reviewer,
-                    },
-                    # Authoritative fields are written last so caller metadata cannot override them.
-                    metadata={
-                        **thaw(request.metadata),
-                        "skill_id": skill.skill_id,
-                        "skill_revision": skill.revision,
-                        "content_digest": skill.content_digest,
-                    },
-                    execution_context=request.execution_context,
-                    idempotency_key=request.idempotency_key,
-                )
-            )
-            if not _covers(event, skill, approve=approve, statuses=_UNREVIEWED):
-                raise failure(
-                    f"the idempotency key of this {decision} belongs to another feedback event"
-                )
+            event = await self._decision_event(request, skill, approve=approve)
             handle = FeedbackIdRequest(feedback_id=event.feedback_id)
-            await self._feedback.acknowledge(handle)
-            await self._feedback.mark_handled(handle)
-        except FeedbackManagerError as error:
+            if event.status is FeedbackStatus.RECEIVED:
+                await self._feedback.acknowledge(handle)
+            if event.status in {FeedbackStatus.RECEIVED, FeedbackStatus.ACKNOWLEDGED}:
+                await self._feedback.mark_handled(handle)
+        except SkillManagerError:
+            raise
+        except Exception as error:
             raise failure(f"{decision} feedback failed for Skill {skill.skill_id!r}") from error
         event_id = str(event.feedback_id)
+        # The stored event is the record of the decision, also when it is resumed.
+        reviewer, reason = _text(event.payload, "reviewer"), _text(event.payload, "feedback")
         updated = skill.replace(
             lifecycle=SkillLifecycle(
                 state=SkillLifecycleState.ACTIVE if approve else SkillLifecycleState.REJECTED,
@@ -870,24 +1113,32 @@ class SkillManager:
             governance=SkillGovernance(
                 approval_event_id=event_id if approve else None,
                 rejection_event_id=None if approve else event_id,
-                reviewer=request.reviewer,
+                reviewer=reviewer,
                 reason=reason,
             ),
         )
+        closed = event.status is _CLOSED[approve]
         try:
-            await self._transition(skill, updated)
+            deferred = await self._transition(skill, updated)
+        except SkillRollbackError:
+            raise
         except Exception as error:
-            await _undo(
-                error,
-                self._feedback.reject(
-                    CloseFeedbackRequest(
-                        feedback_id=event.feedback_id, reason="the lifecycle change was not applied"
-                    )
-                ),
-            )
-            if isinstance(error, SkillRollbackError):
-                raise
+            if not closed:
+                await self._abandon_if_superseded(error, skill, event.feedback_id)
             raise failure(f"Skill {skill.skill_id!r} could not be {decision}") from error
+        if not closed:
+            await self._close_decision(event, updated, skill, approve=approve)
+        if deferred is not None:
+            raise deferred
+        return updated, event_id, False
+
+    async def _close_decision(
+        self, event: FeedbackEvent, updated: Skill, skill: Skill, *, approve: bool
+    ) -> None:
+        """Resolve or reject the decision event; on failure, make the Skill pending again."""
+        failure = SkillApprovalError if approve else SkillRejectionError
+        decision = "approved" if approve else "rejected"
+        reason = updated.lifecycle.reason
         try:
             if approve:
                 await self._feedback.resolve(
@@ -899,12 +1150,112 @@ class SkillManager:
                 await self._feedback.reject(
                     CloseFeedbackRequest(feedback_id=event.feedback_id, reason=reason)
                 )
-        except FeedbackManagerError as error:
+        except (Exception, asyncio.CancelledError) as error:
             await _undo(error, self._transition(updated, skill))
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise failure(
-                f"{decision} feedback for Skill {skill.skill_id!r} was not closed"
+                f"{decision} feedback for Skill {skill.skill_id!r} was not closed;"
+                " the Skill is PENDING_APPROVAL again and a retry resumes the decision"
             ) from error
-        return updated, event_id
+
+    async def _decision_event(
+        self, request: ApproveSkillRequest | RejectSkillRequest, skill: Skill, *, approve: bool
+    ) -> FeedbackEvent:
+        """Return the event recording this decision: resumed when one is open, else submitted."""
+        decision = "approved" if approve else "rejected"
+        reason = request.reason if isinstance(request, ApproveSkillRequest) else request.feedback
+        payload = {"decision": decision, "feedback": reason, "reviewer": request.reviewer}
+        category = FeedbackCategory.APPROVAL if approve else FeedbackCategory.REJECTION
+        if request.idempotency_key is None:
+            # Resume the identical decision a failed attempt left open.
+            for event in await self._feedback.query(
+                FeedbackQuery(
+                    category=category,
+                    target_type=_SKILL_TARGET,
+                    target_id=skill.skill_id,
+                    newest_first=True,
+                    limit=_OPEN_EVENT_LIMIT,
+                    **_tenant_scope(request),
+                )
+            ):
+                if _covers(event, skill, approve=approve, statuses=_OPEN) and all(
+                    event.payload.get(key) == value for key, value in payload.items()
+                ):
+                    return event
+        event = await self._feedback.submit(
+            SubmitFeedbackRequest(
+                source=FeedbackSource.HUMAN,
+                category=category,
+                target=FeedbackTarget(type=_SKILL_TARGET, id=skill.skill_id),
+                payload=payload,
+                # Authoritative fields are written last so caller metadata cannot override them.
+                metadata={
+                    **thaw(request.metadata),
+                    "skill_id": skill.skill_id,
+                    "skill_revision": skill.revision,
+                    "content_digest": skill.content_digest,
+                },
+                execution_context=request.execution_context,
+                idempotency_key=request.idempotency_key,
+            )
+        )
+        if not _covers(event, skill, approve=approve, statuses=_OPEN | {_CLOSED[approve]}):
+            failure = SkillApprovalError if approve else SkillRejectionError
+            raise failure(
+                f"the idempotency key of this {'approval' if approve else 'rejection'} belongs"
+                " to another or a closed feedback event; use a new key"
+            )
+        return event
+
+    async def _replayed(
+        self, request: ApproveSkillRequest | RejectSkillRequest, skill: Skill, *, approve: bool
+    ) -> str | None:
+        """Return the recorded event ID if ``request`` repeats the decision that produced it."""
+        governance = skill.governance
+        recorded = governance.approval_event_id if approve else governance.rejection_event_id
+        if request.idempotency_key is None or recorded is None:
+            return None
+        try:
+            events = await self._feedback.query(
+                FeedbackQuery(
+                    idempotency_key=request.idempotency_key, limit=1, **_tenant_scope(request)
+                )
+            )
+        except Exception as error:
+            failure = SkillApprovalError if approve else SkillRejectionError
+            raise failure("the decision could not be checked for a replay") from error
+        return recorded if events and str(events[0].feedback_id) == recorded else None
+
+    async def _abandon_if_superseded(
+        self, error: Exception, skill: Skill, feedback_id: UUID
+    ) -> None:
+        """Cancel an open decision event once its pending revision is gone for good.
+
+        While the revision is still pending, the event stays open so a retry
+        resumes it. When the registry cannot be read, the event also stays
+        open: the decision may still apply, and the caller receives ``error``.
+        """
+        try:
+            stored = await self._find(skill.skill_id)
+        except Exception:
+            logger.warning("skill_decision_left_open", extra={"skill_id": skill.skill_id})
+            return
+        if stored == skill or (
+            stored is not None
+            and str(feedback_id)
+            in {stored.governance.approval_event_id, stored.governance.rejection_event_id}
+        ):
+            return
+        await _undo(
+            error,
+            self._feedback.cancel(
+                CloseFeedbackRequest(
+                    feedback_id=feedback_id,
+                    reason="the Skill revision changed before the decision was applied",
+                )
+            ),
+        )
 
     async def _rejections(self, parent: Skill) -> tuple[SkillFeedback, ...]:
         limit = self._config.feedback_context_limit
@@ -1022,6 +1373,7 @@ class SkillManager:
                 failures[locator] = _describe(error)
                 continue
             self._owner[skill.skill_id] = source_id
+            self._fingerprints[skill.skill_id] = _fingerprint(content)
             current[locator] = skill.skill_id
         for locator, reason in failures.items():
             self._source_errors[prefix + locator] = reason
@@ -1064,6 +1416,7 @@ class SkillManager:
         if skill is not None:
             await self._registry.remove(skill)
         del self._owner[skill_id]
+        self._fingerprints.pop(skill_id, None)
 
     async def _reindex_if_needed(self) -> None:
         if not self._index_dirty:
@@ -1147,7 +1500,7 @@ def _covers(
     skill: Skill,
     *,
     approve: bool,
-    statuses: frozenset[FeedbackStatus] = _RESOLVED,
+    statuses: frozenset[FeedbackStatus],
 ) -> bool:
     """Return whether a feedback event records a human decision on exactly this revision."""
     category = FeedbackCategory.APPROVAL if approve else FeedbackCategory.REJECTION
@@ -1158,9 +1511,27 @@ def _covers(
         and event.source == FeedbackSource.HUMAN
         and event.status in statuses
         and event.payload.get("decision") == ("approved" if approve else "rejected")
+        and event.metadata.get("skill_id") == skill.skill_id
         and event.metadata.get("skill_revision") == skill.revision
         and event.metadata.get("content_digest") == skill.content_digest
     )
+
+
+def _fingerprint(document: str) -> str:
+    """Return the SHA-256 digest of a document, remembered instead of the full text."""
+    return sha256(document.encode()).hexdigest()
+
+
+def _text(payload: Mapping[str, object], key: str) -> str | None:
+    value = payload.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _tenant_scope(request: ApproveSkillRequest | RejectSkillRequest) -> dict[str, Any]:
+    """Return the `FeedbackQuery` fields feedback-manager scopes idempotency keys by."""
+    context = request.execution_context
+    tenant = None if context is None else context.tenant_id
+    return {"tenant_id": tenant, "unscoped_only": tenant is None}
 
 
 async def _snapshot(source: SkillSource) -> SkillSourceSnapshot | Exception:
@@ -1170,21 +1541,64 @@ async def _snapshot(source: SkillSource) -> SkillSourceSnapshot | Exception:
         return error
 
 
-async def _restore_document(source: SkillSource, skill_id: str, previous: Skill | None) -> None:
-    if previous is None:
-        await source.delete(SkillRef(skill_id=skill_id))
-    else:
-        await source.save(previous)
+async def _change_document(
+    source: SkillSource,
+    change: SaveSkillDocumentRequest | DeleteSkillDocumentRequest,
+    previous: str | None,
+) -> None:
+    """Apply one source change; if it fails, restore ``previous`` exactly."""
+    try:
+        if isinstance(change, SaveSkillDocumentRequest):
+            await source.save(change)
+        else:
+            await source.delete(change)
+    except _REFUSED:
+        # The source refused before writing anything.
+        raise
+    except (Exception, asyncio.CancelledError) as error:
+        attempted = change.document if isinstance(change, SaveSkillDocumentRequest) else None
+        await _undo(error, _restore_document(source, change.skill_id, previous, attempted))
+        raise
 
 
-async def _undo(error: Exception, compensation: Any) -> None:
+async def _restore_document(
+    source: SkillSource, skill_id: str, previous: str | None, attempted: str | None
+) -> None:
+    """Make the stored document ``previous`` again, whether or not ``attempted`` was applied.
+
+    The restore is conditional on the stored document being ``attempted`` or
+    already ``previous``, so it is idempotent and never overwrites a
+    concurrent writer.
+    """
+    if previous is not None:
+        await source.save(
+            SaveSkillDocumentRequest(skill_id=skill_id, document=previous, expected=attempted)
+        )
+        return
+    # Restoring an absent document only follows the creation of ``attempted``.
+    assert attempted is not None
+    await source.delete(DeleteSkillDocumentRequest(skill_id=skill_id, expected=attempted))
+
+
+async def _undo(error: BaseException, compensation: Awaitable[object]) -> None:
     """Await ``compensation`` after ``error``; raise both when the compensation fails too."""
     try:
         await compensation
-    except Exception as failure:
-        raise SkillRollbackError(
-            "an operation failed and could not be rolled back", [error, failure]
-        ) from None
+    except (Exception, asyncio.CancelledError) as failure:
+        raise _rollback_error(error, failure) from None
+
+
+def _rollback_error(*errors: BaseException) -> SkillRollbackError:
+    """Group an operation failure with the failure that left it partially applied."""
+    members: list[Exception] = []
+    for error in errors:
+        if isinstance(error, Exception):
+            members.append(error)
+        else:
+            cancelled = SkillManagerError("the operation was cancelled before it completed")
+            cancelled.__cause__ = error
+            members.append(cancelled)
+    return SkillRollbackError("an operation failed and could not be rolled back", members)
 
 
 __all__ = ["SkillManager"]

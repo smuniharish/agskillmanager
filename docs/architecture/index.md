@@ -25,16 +25,20 @@ methods are async; filesystem/YAML work runs in threads where needed.
 
 Mutations are serialized by one mutation lock and run to completion even when the
 caller is cancelled. Writes across source, registry and feedback-manager use
-compensation rather than one transaction; a failed compensation raises
-`SkillRollbackError`. In-process caches and error histories are bounded, and a
+compensation rather than one transaction: each step is a conditional write, a
+failure restores the exact previous state, and a failed compensation raises
+`SkillRollbackError`. Decisions are resumable, so a retry completes a partially
+applied approval or rejection. In-process caches and error histories are bounded, and a
 failing source does not stop the others. Discovery results are re-validated by the
 manager; capability requirements resolve concurrently (bounded by
 `capability_concurrency`) and keep the router's ranking.
 
-Registries use compare-and-swap, and PostgreSQL storage additionally guarantees a
-single active revision per name/version across processes. Sources are written
-first, so concurrent cross-process writes of the same Skill can make a source
-diverge until the next refresh.
+Source writes are conditional on the expected document under a lock shared by
+every process (a directory file lock, or a PostgreSQL advisory lock), and
+registries use compare-and-swap; PostgreSQL additionally guarantees a single active
+revision per name/version. A stale manager gets `SkillConflictError` rather than
+overwriting newer work. Errors from injected components are sanitized at the
+manager boundary.
 
 Application-created collaborators are application-owned; the manager closes only
 the defaults it creates. Pending Skills are persisted to sources; restart-safe

@@ -12,6 +12,13 @@ class TestMyRegistry(SkillRegistryContract):
         registry = MyRegistry(dsn)
         await registry.truncate()  # every test starts from an empty catalog
         return registry
+
+
+class TestMySource(SkillSourceContract):
+    async def make_source(self, limits):  # a skill_manager.SourceLimits
+        return MySource(
+            max_documents=limits.max_documents, max_document_bytes=limits.max_document_bytes
+        )
 ```
 
 Each test calls ``aclose`` on the object it made. The tests are plain
@@ -29,7 +36,7 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
-from skill_manager.errors import SkillConflictError, SkillNotFoundError
+from skill_manager.errors import SkillConflictError, SkillNotFoundError, SkillSourceLimitError
 from skill_manager.models import (
     Skill,
     SkillGovernance,
@@ -46,7 +53,12 @@ from skill_manager.requests import (
     SkillRef,
     SkillYamlDocument,
 )
-from skill_manager.validation import parse_skill_yaml
+from skill_manager.sources import (
+    DeleteSkillDocumentRequest,
+    SaveSkillDocumentRequest,
+    SourceLimits,
+)
+from skill_manager.validation import dump_skill_yaml, parse_skill_yaml
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
@@ -81,6 +93,18 @@ def _activated(skill: Skill) -> Skill:
     return skill.replace(lifecycle=SkillLifecycle())
 
 
+def _save(skill: Skill, expected: Skill | None) -> SaveSkillDocumentRequest:
+    return SaveSkillDocumentRequest(
+        skill_id=skill.skill_id,
+        document=dump_skill_yaml(skill),
+        expected=None if expected is None else dump_skill_yaml(expected),
+    )
+
+
+def _delete(skill_id: str, expected: Skill) -> DeleteSkillDocumentRequest:
+    return DeleteSkillDocumentRequest(skill_id=skill_id, expected=dump_skill_yaml(expected))
+
+
 async def _parse(content: str) -> Skill:
     return await parse_skill_yaml(SkillYamlDocument(content=content))
 
@@ -109,12 +133,16 @@ class SkillSourceContract(_Contract, ABC):
     """Promises every `SkillSource` keeps."""
 
     @abstractmethod
-    async def make_source(self) -> SkillSource:
-        """Return a new, empty source."""
+    async def make_source(self, limits: SourceLimits) -> SkillSource:
+        """Return a new, empty source that enforces ``limits``."""
 
-    def _with_source(self, test: Callable[[SkillSource], Awaitable[None]]) -> None:
+    def _with_source(
+        self,
+        test: Callable[[SkillSource], Awaitable[None]],
+        limits: SourceLimits | None = None,
+    ) -> None:
         async def run() -> None:
-            source = await self.make_source()
+            source = await self.make_source(limits or SourceLimits())
             try:
                 await test(source)
             finally:
@@ -131,64 +159,169 @@ class SkillSourceContract(_Contract, ABC):
         self._with_source(test)
 
     def test_empty_source_loads_nothing(self) -> None:
-        """A new source loads no documents and no errors."""
+        """A new source loads no documents and no errors, and reads None."""
 
         async def test(source: SkillSource) -> None:
             snapshot = await source.load()
             _check(not snapshot.documents, "a new source must load no documents")
             _check(not snapshot.errors, "a new source must report no errors")
-
-        self._with_source(test)
-
-    def test_saved_skill_round_trips(self) -> None:
-        """A saved Skill loads back as an equal Skill."""
-
-        async def test(source: SkillSource) -> None:
-            skill = _skill()
-            await source.save(skill)
-            documents = list((await source.load()).documents.values())
-            _check(len(documents) == 1, "load must return exactly the saved document")
             _check(
-                await _parse(documents[0]) == skill,
-                "the loaded document must parse back to the saved Skill",
+                await source.read(SkillRef(skill_id=_skill().skill_id)) is None,
+                "read must return None for an unknown Skill",
             )
 
         self._with_source(test)
 
-    def test_save_replaces_the_previous_document(self) -> None:
-        """Saving a Skill again replaces its document."""
+    def test_saved_document_round_trips(self) -> None:
+        """A created document is read and loaded back exactly."""
+
+        async def test(source: SkillSource) -> None:
+            skill = _skill()
+            await source.save(_save(skill, None))
+            document = dump_skill_yaml(skill)
+            _check(
+                await source.read(SkillRef(skill_id=skill.skill_id)) == document,
+                "read must return the saved document unchanged",
+            )
+            documents = list((await source.load()).documents.values())
+            _check(documents == [document], "load must return exactly the saved document")
+            _check(await _parse(documents[0]) == skill, "the document must parse back")
+
+        self._with_source(test)
+
+    def test_save_replaces_only_the_expected_document(self) -> None:
+        """Save replaces a document only when the caller read the stored one."""
 
         async def test(source: SkillSource) -> None:
             pending = _skill(state=SkillLifecycleState.PENDING_APPROVAL)
             active = _activated(pending)
-            await source.save(pending)
-            await source.save(active)
-            documents = list((await source.load()).documents.values())
-            _check(len(documents) == 1, "saving the same Skill twice must keep one document")
-            _check(await _parse(documents[0]) == active, "the latest save must win")
+            ref = SkillRef(skill_id=pending.skill_id)
+            await source.save(_save(pending, None))
+            await _raises(
+                SkillConflictError,
+                source.save(_save(active, None)),
+                "creating a document that exists must conflict",
+            )
+            await _raises(
+                SkillConflictError,
+                source.save(_save(active, _skill("other-skill"))),
+                "a save with a stale expected document must conflict",
+            )
+            _check(
+                await source.read(ref) == dump_skill_yaml(pending),
+                "a refused save must not change the document",
+            )
+            await source.save(_save(active, pending))
+            await source.save(_save(active, pending))
+            _check(
+                await source.read(ref) == dump_skill_yaml(active),
+                "the conditional save must win and repeating it must be a no-op",
+            )
+            _check(len((await source.load()).documents) == 1, "a Skill keeps one document")
 
         self._with_source(test)
 
-    def test_delete_removes_the_document(self) -> None:
-        """Delete removes only the given Skill."""
+    def test_delete_is_conditional(self) -> None:
+        """Delete removes only the expected document of the given Skill."""
 
         async def test(source: SkillSource) -> None:
             kept, deleted = _skill("kept-skill"), _skill("deleted-skill")
-            await source.save(kept)
-            await source.save(deleted)
-            await source.delete(SkillRef(skill_id=deleted.skill_id))
-            documents = [await _parse(text) for text in (await source.load()).documents.values()]
-            _check(documents == [kept], "delete must remove only the given Skill")
+            await source.save(_save(kept, None))
+            await source.save(_save(deleted, None))
+            await _raises(
+                SkillConflictError,
+                source.delete(_delete(deleted.skill_id, kept)),
+                "a delete with a stale expected document must conflict",
+            )
+            await source.delete(_delete(deleted.skill_id, deleted))
+            await source.delete(_delete(deleted.skill_id, deleted))
+            documents = list((await source.load()).documents.values())
+            _check(documents == [dump_skill_yaml(kept)], "delete must remove only the given Skill")
 
         self._with_source(test)
 
-    def test_delete_ignores_unknown_ids(self) -> None:
-        """Deleting an unknown Skill is a no-op."""
+    def test_concurrent_conditional_saves_have_one_winner(self) -> None:
+        """Of several saves expecting the same document, exactly one applies."""
 
         async def test(source: SkillSource) -> None:
-            await source.delete(SkillRef(skill_id=_skill().skill_id))
+            base = _skill()
+            await source.save(_save(base, None))
+            updates = [
+                base.replace(revision=2, instructions=(f"Writer {index}.",)) for index in range(5)
+            ]
+            results = await asyncio.gather(
+                *(source.save(_save(update, base)) for update in updates),
+                return_exceptions=True,
+            )
+            winners = [
+                update for update, result in zip(updates, results, strict=True) if not result
+            ]
+            _check(len(winners) == 1, "exactly one concurrent save must win")
+            _check(
+                all(isinstance(result, SkillConflictError) for result in results if result),
+                "every losing save must raise SkillConflictError",
+            )
+            _check(
+                await source.read(SkillRef(skill_id=base.skill_id)) == dump_skill_yaml(winners[0]),
+                "the stored document must be the winner's",
+            )
 
         self._with_source(test)
+
+    def test_oversized_documents_are_refused_before_writing(self) -> None:
+        """A document above ``max_document_bytes`` UTF-8 bytes is never stored."""
+
+        async def test(source: SkillSource) -> None:
+            small = _skill()
+            await source.save(_save(small, None))
+            # Each "é" is two UTF-8 bytes, so a character count would undercount.
+            large = small.replace(revision=2, instructions=("é" * 600,))
+            await _raises(
+                SkillSourceLimitError,
+                source.save(_save(large, small)),
+                "an oversized document must raise SkillSourceLimitError",
+            )
+            _check(
+                await source.read(SkillRef(skill_id=small.skill_id)) == dump_skill_yaml(small),
+                "a refused save must leave the stored document unchanged",
+            )
+
+        self._with_source(test, SourceLimits(max_document_bytes=1000))
+
+    def test_capacity_limits_new_documents_only(self) -> None:
+        """At capacity, new documents are refused and existing ones may change."""
+
+        async def test(source: SkillSource) -> None:
+            first, second = _skill("first-skill"), _skill("second-skill")
+            await source.save(_save(first, None))
+            await source.save(_save(second, None))
+            await _raises(
+                SkillSourceLimitError,
+                source.save(_save(_skill("third-skill"), None)),
+                "a document beyond max_documents must raise SkillSourceLimitError",
+            )
+            updated = first.replace(revision=2, instructions=("Updated at capacity.",))
+            await source.save(_save(updated, first))
+            _check(len((await source.load()).documents) == 2, "capacity must hold")
+
+        self._with_source(test, SourceLimits(max_documents=2))
+
+    def test_concurrent_creates_respect_capacity(self) -> None:
+        """Concurrent creates never exceed ``max_documents``."""
+
+        async def test(source: SkillSource) -> None:
+            results = await asyncio.gather(
+                *(source.save(_save(_skill(f"skill-{index}"), None)) for index in range(6)),
+                return_exceptions=True,
+            )
+            _check(sum(result is None for result in results) == 2, "two creates must succeed")
+            _check(
+                all(isinstance(result, SkillSourceLimitError) for result in results if result),
+                "every refused create must raise SkillSourceLimitError",
+            )
+            _check(len((await source.load()).documents) == 2, "capacity must hold")
+
+        self._with_source(test, SourceLimits(max_documents=2))
 
 
 class SkillRegistryContract(_Contract, ABC):

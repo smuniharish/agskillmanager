@@ -65,14 +65,27 @@ closing raise `SkillManagerClosedError`.
 
 ## Multiple processes
 
-Keyed locks serialize in-process writes. Registries use compare-and-swap, and a
-shared PostgreSQL registry enforces one active revision per name/version across
-processes. Sources are written before the registry and have no compare-and-swap,
-so concurrent cross-process writes of the same `skill_id` can make a source
-diverge from the registry until the next refresh. Provision backups and reconcile
-operational failures.
+One mutation lock serializes a manager's own writes; it is process-local. Across
+managers and processes, source writes are conditional on the expected document
+under the source's lock (a directory file lock or a PostgreSQL advisory lock), and
+registry writes are compare-and-swap, so a stale manager raises
+`SkillConflictError` instead of overwriting newer work. Call
+`refresh(RefreshRequest())` and retry. See
+[concurrency across processes](storage.md#concurrency-across-processes).
 
-Logs use Python logging. Lifecycle events exclude raw instruction and query
+## Error messages
+
+Errors raised to callers are sanitized at the manager boundary. Messages written
+by this package are kept. Errors raised by injected components (sources,
+registries, providers, feedback stores) and third-party libraries may carry
+DSNs, tokens or other secrets, so they are replaced by an error of the same
+category (`SkillSourceError`, `SkillDiscoveryError`, ..., or `SkillManagerError`)
+whose message names only the original type. The original is chained as
+`__cause__` for secure, internal diagnostics; never log it where untrusted users
+can read it. `source_errors`, `observability_errors` and events hold type names
+only.
+
+Logs use Python logging and carry IDs and error types, never error messages. Lifecycle events exclude raw instruction and query
 contents. Sink or XAI failures are logged and retained in bounded
 `observability_errors` (`"event.name: ErrorType"` strings) without hiding the
 business result.

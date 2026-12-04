@@ -4,7 +4,9 @@ Each operation takes one frozen, validated request model, mirroring the
 request objects of the downstream packages (RetrievalLoom, feedback-manager,
 mcp-capability-router, refresh-engine and agxai). Invalid input fails when the
 request is built, with `pydantic.ValidationError`; input values are never
-echoed in the error.
+echoed in the error. Domain models such as `Skill` are validated again when a
+request receives them, including every nested model, so instances built with
+``model_construct`` cannot bypass validation.
 """
 
 from __future__ import annotations
@@ -42,14 +44,6 @@ class RequestModel(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", arbitrary_types_allowed=True, hide_input_in_errors=True
     )
-
-
-def _revalidate(skill: Skill) -> Skill:
-    return Skill.model_validate(skill.model_dump())
-
-
-ValidatedSkill = Annotated[Skill, AfterValidator(_revalidate)]
-"""A Skill validated again at the request boundary, even if built with ``model_construct``."""
 
 
 class SkillRef(RequestModel):
@@ -188,7 +182,7 @@ class RegisterSkillRequest(RequestModel):
             existing Skill, then the first source.
     """
 
-    skill: ValidatedSkill
+    skill: Skill
     source_id: SourceId | None = None
 
 
@@ -281,7 +275,7 @@ class LifecycleTransition(RequestModel):
     """
 
     previous: Skill
-    current: ValidatedSkill
+    current: Skill
 
     @model_validator(mode="after")
     def _same_revision(self) -> Self:
@@ -353,8 +347,8 @@ class ResolveDependenciesRequest(RequestModel):
             bounding worst-case backtracking.
     """
 
-    roots: Annotated[tuple[ValidatedSkill, ...], Field(min_length=1, max_length=100)]
-    catalog: tuple[ValidatedSkill, ...]
+    roots: Annotated[tuple[Skill, ...], Field(min_length=1, max_length=100)]
+    catalog: tuple[Skill, ...]
     max_steps: int = Field(default=DEFAULT_MAX_STEPS, ge=1)
 
     @model_validator(mode="after")
@@ -402,5 +396,4 @@ __all__ = [
     "SkillQuery",
     "SkillRef",
     "SkillYamlDocument",
-    "ValidatedSkill",
 ]

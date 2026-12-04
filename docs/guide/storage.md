@@ -41,53 +41,99 @@ Unreadable or invalid documents keep their last good revision and are reported i
 `manager.source_errors` (a read-only mapping keyed `"source_id:locator"`); healthy
 documents remain available. `REJECTED` documents are always kept.
 
-## Filesystem limits
+## Source limits
+
+Every source enforces two limits, before writing as well as while loading, so a
+document that was saved can always be loaded again:
+
+- `max_document_bytes` (default 1,000,000): the UTF-8 size of one document. A
+  larger document is refused with `SkillSourceLimitError` and nothing is written;
+  on load it is reported in `source_errors`.
+- `max_documents` (default 100,000): a new Skill beyond the limit is refused with
+  `SkillSourceLimitError`. Rewriting an existing document is always allowed, also
+  when the source is full. The count is taken under the source's write lock, so
+  concurrent registrations, in any process, never exceed it.
+
+`SkillManagerConfig.max_document_bytes` additionally bounds every document the
+manager writes or parses. A refused write changes neither the source nor the
+registry.
+
+## Filesystem source
 
 `FilesystemSkillSource` reads `*.yaml` and `*.yml` files in its root and:
 
-- Rejects symbolic links, non-regular files and path escapes.
-- Reports files larger than `max_document_bytes` (default 1,000,000) as errors.
-- Fails the whole load when the directory holds more than `max_documents`
-  (default 100,000) documents.
-- Reports two documents declaring the same `skill_id` as an error.
-- Writes atomically (temporary file, `fsync`, rename) and preserves loaded filenames.
+- Opens files without following symbolic links and rejects links, non-regular
+  files and path escapes. It checks that the opened file is the one that was
+  listed (inode, size and modification time), so a swap between listing and
+  reading is reported instead of read.
+- Reports invalid UTF-8 and two documents declaring the same `skill_id` as errors.
+- Fails the whole load when the directory holds more than `max_documents` documents.
+- Writes to a temporary file in the same directory, flushes it to disk, renames it
+  atomically over the target and syncs the directory, so a document is never torn.
+  Loaded filenames are preserved; new Skills are written to `<skill_id>.yaml`.
+- Holds an exclusive lock on `<root>/.agskillmanager.lock` (`filelock`) for every
+  load, read and write; `lock_timeout` (default 30 s) bounds the wait.
 
 ## Write and compensation flow
 
-Registration and generation run under the manager's mutation lock and write the
-source before the registry:
+The source and the registry are independent stores, so a mutation is a
+*compensated* sequence of conditional writes, not an atomic transaction.
+Registration, generation and removal write the source document first; approval
+and rejection compare-and-swap the registry first:
 
 ```mermaid
 flowchart TD
-    start["register / generate"] --> check["registry.check_put (no write)"]
+    start["register / generate / remove"] --> check["registry.check_put (register and generate; no write)"]
     check -->|conflict| fail["raise; nothing written"]
-    check --> save["source.save"]
-    save -->|fails| fail
-    save --> put["registry.put"]
-    put -->|ok| index["mark discovery index stale"]
-    put -->|fails| undo["restore previous document or delete new one"]
-    undo -->|ok| raise["re-raise original error"]
-    undo -->|fails| rollback["raise SkillRollbackError (exceptions[0] = original error)"]
+    check --> read["read the current document; it must be the one this manager knows"]
+    read -->|changed elsewhere| conflict["SkillConflictError; call refresh"]
+    read --> save["source.save / delete, conditional on that exact document"]
+    save -->|refused: conflict or limit| fail
+    save -->|fails| restore
+    save --> put["registry.put / remove (compare-and-swap)"]
+    put -->|ok| done["commit; mark discovery index stale"]
+    put -->|fails, but was applied| done
+    put -->|fails| restore["restore the exact previous document (conditional, idempotent)"]
+    restore -->|ok| raise["re-raise the original error"]
+    restore -->|fails| rollback["SkillRollbackError (exceptions[0] = original error)"]
 ```
 
-Lifecycle transitions (approve, reject) and removals work the other way round:
-they compare-and-swap the registry first, then update or delete the source
-document, and undo the registry change if the source write fails. Without a
-source, only the registry is written.
+- Before writing, the manager reads the stored document under the source's lock.
+  It replaces it only if it is the document this manager last read or wrote, or
+  the serialization of the registry's revision (written by another manager sharing
+  the registry). Otherwise it raises `SkillConflictError`; `refresh(RefreshRequest())`
+  reloads the source.
+- A source write that raises leaves the document either unchanged or exactly the
+  requested result (for example when the directory sync fails after the rename).
+  The manager does not guess: it restores the exact previous document with
+  another conditional write, which is a no-op if the first write never happened.
+- When a registry write raises, the manager reads the registry back. If the write
+  was applied after all, the mutation is completed instead of undone; if the
+  outcome cannot be read, it raises `SkillRollbackError`.
+- Approvals and rejections compare-and-swap the lifecycle in the registry, then
+  write the document, and swap the lifecycle back if the document write fails.
 
 `SkillRollbackError` is an `ExceptionGroup`: the first exception is the original
-failure and the rest are compensation failures. The source and registry may then
-disagree; fix the backend and call `refresh(RefreshRequest())` to resynchronize.
+failure and the rest are compensation failures. Only then may the source and
+registry disagree; fix the backend and call `refresh(RefreshRequest())`.
 
 ## Concurrency across processes
 
-One manager serializes writes in-process. Registries use compare-and-swap
-(`remove(skill)` and `replace_lifecycle(LifecycleTransition(previous=..., current=...))`),
-and the PostgreSQL registry enforces one active revision per name/version across
-processes. Sources are written first and are not compare-and-swap, so concurrent
-cross-process writes of the same `skill_id` can leave a source document that
-differs from the registry until the next refresh. Route writes for one Skill
-through one process when that matters.
+Several managers, in one or many processes, can share sources and a registry:
+
+| Layer | Guarantee |
+|---|---|
+| Manager | One mutation lock serializes the manager's own writes. It is process-local. |
+| Filesystem source | Writes are conditional on the expected document, under an exclusive `filelock` on the directory shared by every process (and hosts whose shared filesystem supports `flock`/`LockFileEx`). |
+| PostgreSQL source | Writes are conditional on the expected document inside a transaction holding a per-source advisory lock; the document limit is checked under the same lock. |
+| Registries | `put`, `remove(skill)` and `replace_lifecycle(LifecycleTransition(previous=..., current=...))` are compare-and-swap; PostgreSQL enforces one active revision per name/version. |
+
+A stale manager therefore gets `SkillConflictError` instead of overwriting newer
+work, and two managers creating the same Skill produce one winner. Locks are
+never nested: the manager's lock is taken first, then one store lock per call, so
+managers cannot deadlock each other. Programs that edit a source directory
+without the lock are not coordinated; their edits are detected as conflicts when
+a manager is about to replace the document.
 
 ## PostgreSQL
 
@@ -107,9 +153,15 @@ See the [PostgreSQL example](../examples/index.md#service-backed-examples).
 ## Custom backends
 
 Subclass `SkillSource` (`source_id`, `load() -> SkillSourceSnapshot`,
-`save(skill)`, `delete(SkillRef)`) or `SkillRegistry` (`put`, `check_put`,
+`read(SkillRef)`, conditional `save(SaveSkillDocumentRequest)` and
+`delete(DeleteSkillDocumentRequest)`) or `SkillRegistry` (`put`, `check_put`,
 `get(SkillRef)`, `by_name(SkillLookup)`, `all(SkillQuery)` ordered by Skill ID,
-compare-and-swap `remove(skill)` and `replace_lifecycle(LifecycleTransition)`),
-then subclass the shipped `SkillSourceContract` or `SkillRegistryContract` from
-`skill_manager.testing` in your test suite.
+compare-and-swap `remove(skill)` and `replace_lifecycle(LifecycleTransition)`).
+Inside your source's lock, read the stored document and call
+`request.plan(StoredSkillDocument(content=stored))`: it returns whether to write
+and raises `SkillConflictError` when the document is not the expected one. Use
+`SourceLimits.check_size(request)` and
+`SourceLimits.check_capacity(SourceCapacityCheck(skill_id=..., stored_documents=...))`
+before a new document is written. Then subclass the shipped `SkillSourceContract`
+or `SkillRegistryContract` from `skill_manager.testing` in your test suite.
 See [extension APIs](../api/extensions.md) and [Agent Skills](../agent-skills/index.md).

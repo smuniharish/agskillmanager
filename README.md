@@ -101,9 +101,14 @@ persistent feedback store for restart-safe approvals. Upgrading from 2.x? Read
 - Strict YAML (duplicate keys rejected), bounded documents, and filesystem sources
   that reject symlinks and write atomically.
 - Credential-like keys rejected at any depth; deeply immutable models.
-- Failed writes are compensated; an uncompensated failure raises
-  `SkillRollbackError`. Cancelled mutations finish before `CancelledError` is
-  re-raised, and a closed manager raises `SkillManagerClosedError`.
+- Conditional source writes under a cross-process lock and compare-and-swap
+  registries: a stale manager gets `SkillConflictError`, never overwrites newer work.
+- Failed writes restore the exact previous state; an uncompensated failure raises
+  `SkillRollbackError`. Approvals and rejections resume after partial failures.
+  Cancelled mutations finish before `CancelledError` is re-raised, and a closed
+  manager raises `SkillManagerClosedError`.
+- Source limits enforced before every write; generated Skills revalidated deeply;
+  imported rejection evidence verified; injected components' error messages withheld.
 - Bounded dependency resolution (`dependency_max_steps`) and capability resolution
   concurrency (`capability_concurrency`).
 

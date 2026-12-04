@@ -39,9 +39,33 @@ request-object APIs of the new major releases of the first-party dependencies.
   `SkillConflictError` if another writer changed the Skill, in memory and in
   PostgreSQL (atomic SQL, `version_key` column for PEP 440-equal versions). A
   `skill_id` keeps its name and version forever; revisions only move forward.
-- Every mutation compensates on failure (previous source document restored, new
-  documents deleted, lifecycle reverted by CAS). If compensation also fails, the new
-  `SkillRollbackError` (an `ExceptionGroup`) carries the original error first.
+- Source writes are conditional: `SkillSource.save(SaveSkillDocumentRequest)` and
+  `delete(DeleteSkillDocumentRequest)` change a document only if it is still the
+  exact `expected` document, under a lock shared by every process (`filelock` on the
+  filesystem directory, a transaction-scoped advisory lock in PostgreSQL). Stale
+  managers and create/create races get `SkillConflictError` instead of overwriting
+  newer work; repeating an applied write is a no-op.
+- Every mutation compensates on failure by restoring the exact previous document
+  (also after partial writes, such as a failed directory sync after the rename) and
+  reverting the lifecycle by CAS; a registry write that failed but was applied is
+  completed instead. If compensation also fails, the new `SkillRollbackError` (an
+  `ExceptionGroup`) carries the original error first.
+- Source limits (`max_document_bytes`, `max_documents`) are enforced before writing,
+  under the source lock, raising the new `SkillSourceLimitError`; rewriting an
+  existing document is allowed at capacity.
+- Approvals and rejections are resumable: a retry after a failed acknowledge, mark
+  handled, store write, resolve or reject finishes the same feedback event, without
+  duplicate evidence; a cancelled decision that was applied is still closed.
+- Loaded `REJECTED` documents must carry verified rejection evidence (matching Skill
+  ID, revision, digest, reviewer, human source and closed `REJECTED` status); the new
+  `SkillManagerConfig.retain_unverified_rejections` sets the policy for events
+  missing from, or unreadable in, the feedback store.
+- Error messages of injected components and third-party libraries are withheld at
+  the manager boundary (category kept, original chained as `__cause__`).
+- `RetrievalLoomDiscoveryProvider.aclose()` waits for in-flight discovery and
+  indexing, rejects new calls and closes an owned engine once.
+- Every model revalidates instances, so `model_construct`-built invalid nested
+  models returned by generators or validators are refused.
 - Cancellation: a started mutation runs to completion and then re-raises
   `CancelledError`, so stores never stay half-written.
 - `aclose()` is idempotent, waits for in-flight operations, closes every owned resource
@@ -110,8 +134,11 @@ request-object APIs of the new major releases of the first-party dependencies.
 - `DiscoveryProvider.discover(request)`, `SkillRegistry.by_name(lookup)` and
   `SkillRegistry.all(query)` take request objects; update custom implementations.
 - `skill_manager._xai.record_decision` takes agxai `EvidenceInput` and `DecisionInput`.
-- `SkillSource.load()` returns `SkillSourceSnapshot(documents, errors)`;
-  `SkillSource.delete(SkillRef)`; `SkillRegistry.get(SkillRef)`, CAS
+- `SkillSource.load()` returns `SkillSourceSnapshot(documents, errors)`; sources add
+  `read(SkillRef)` and take conditional `save(SaveSkillDocumentRequest)` and
+  `delete(DeleteSkillDocumentRequest)` (see `StoredSkillDocument`, `SourceLimits`,
+  `SourceCapacityCheck`); `SkillSourceContract.make_source(limits)` receives
+  `SourceLimits`; `SkillRegistry.get(SkillRef)`, CAS
   `SkillRegistry.remove(skill)` and `replace_lifecycle(LifecycleTransition)`;
   `DiscoveryProvider.index(IndexSkillsRequest)`.
 - Removed `list_pending_skills` (use `list_skills(SkillQuery(states=...))`),

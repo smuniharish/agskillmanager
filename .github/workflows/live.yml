@@ -1,8 +1,9 @@
 name: Live integrations
 
-# Runs the `live` test marker against real services. Manual only: it needs repository
-# secrets (OPENAI_API_KEY, optional OPENAI_BASE_URL and OPENAI_MODEL). Tests whose
-# service is not configured are skipped, never faked.
+# Runs the `live` test marker against real services. Manual only, because it calls a paid
+# model endpoint. Required repository secret: EXPLABS_API_KEY or OPENAI_API_KEY (optional:
+# OPENAI_BASE_URL, OPENAI_MODEL). PostgreSQL, an OpenTelemetry Collector and the local MCP
+# server are provisioned by the job itself. Any skipped required test fails the run.
 on:
   workflow_dispatch:
 
@@ -11,8 +12,9 @@ permissions:
 
 jobs:
   live:
-    name: Live LLM, PostgreSQL, OpenTelemetry
+    name: Live LLM, PostgreSQL, MCP, OpenTelemetry
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:18-alpine
@@ -24,12 +26,21 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
+      EXPLABS_API_KEY: ${{ secrets.EXPLABS_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
       OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
       SKILL_MANAGER_TEST_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/skill_manager
       SKILL_MANAGER_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/skill_manager
+      SKILL_MANAGER_MCP_URL: http://127.0.0.1:8765/mcp
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://127.0.0.1:4318
     steps:
+      - name: Require a model credential
+        run: |
+          if [ -z "$EXPLABS_API_KEY" ] && [ -z "$OPENAI_API_KEY" ]; then
+            echo "::error::Set the EXPLABS_API_KEY or OPENAI_API_KEY repository secret."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -38,4 +49,45 @@ jobs:
           python-version: "3.14"
           enable-cache: true
       - run: uv sync --locked --all-extras --all-groups --no-group models
-      - run: uv run --no-sync pytest -m live -rs --no-cov
+      - name: Start the OpenTelemetry Collector
+        run: |
+          docker run -d --name otel -p 127.0.0.1:4318:4318 \
+            -v "$PWD/.github/live/otel-collector.yaml:/etc/otelcol/config.yaml:ro" \
+            otel/opentelemetry-collector:0.166.0
+      - name: Start the local MCP server
+        run: |
+          nohup uv run --no-sync python examples/local_mcp_server.py > mcp.log 2>&1 &
+          curl -s -o /dev/null --retry 30 --retry-delay 1 --retry-connrefused "$SKILL_MANAGER_MCP_URL"
+      # The local-model test needs the `models` group and downloaded weights; it is optional
+      # and excluded here, so every selected test must run.
+      - run: uv run --no-sync pytest -m live -k "not local_models" -rs --no-cov --junitxml=live.xml
+      - name: Fail on skipped tests and summarize
+        if: always()
+        run: |
+          uv run --no-sync python - <<'EOF'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse("live.xml").iter("testcase")
+          rows, skipped = [], 0
+          for case in cases:
+              status = "passed"
+              for tag in ("failure", "error", "skipped"):
+                  if case.find(tag) is not None:
+                      status = tag
+              skipped += status == "skipped"
+              rows.append(f"| `{case.get('name')}` | {status} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("| Live test | Result |\n| --- | --- |\n" + "\n".join(rows) + "\n")
+              summary.write("\nNot run: `test_live_local_models` (optional `models` group).\n")
+          if skipped:
+              sys.exit(f"{skipped} required live test(s) were skipped")
+          EOF
+      - name: Verify the collector received the example's telemetry
+        run: docker logs otel 2>&1 | grep -q "agskillmanager-example"
+      - name: Service logs
+        if: failure()
+        run: |
+          cat mcp.log || true
+          docker logs otel 2>&1 | tail -n 100 || true

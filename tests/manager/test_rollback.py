@@ -1,4 +1,8 @@
-"""Compensation, cancellation, concurrency and shutdown of manager mutations."""
+"""Compensation, fault injection, cancellation, concurrency and shutdown of mutations.
+
+Every injected failure carries a secret, which must never reach the caller's
+error message, and every test checks both stores after the failure.
+"""
 
 from __future__ import annotations
 
@@ -22,19 +26,31 @@ from skill_manager import (
     SkillLifecycleState,
     SkillManager,
     SkillManagerClosedError,
+    SkillManagerError,
     SkillManagerSetup,
     SkillNotFoundError,
     SkillQuery,
+    SkillRef,
     SkillRejectionError,
     SkillRollbackError,
+    api,
     dump_skill_yaml,
 )
+from skill_manager.sources import SaveSkillDocumentRequest, StoredSkillDocument
 from tests.helpers import FlakyFeedback, FlakyRegistry, MemorySource, make_skill
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Coroutine
+    from typing import Any
 
 PENDING = SkillLifecycleState.PENDING_APPROVAL
+ACTIVE = SkillLifecycleState.ACTIVE
+REJECTED = SkillLifecycleState.REJECTED
+SECRET = "postgresql://admin:hunter2@db"
+
+
+def boom() -> OSError:
+    return OSError(f"cannot reach {SECRET}")
 
 
 class Harness:
@@ -51,11 +67,30 @@ class Harness:
     async def register(self, skill: Skill) -> Skill:
         return await self.manager.register_skill(RegisterSkillRequest(skill=skill))
 
-    async def current(self, skill_id: str) -> Skill:
-        return await self.manager.load(LoadSkillRequest(name_or_skill_id=skill_id))
+    async def stored(self, skill_id: str) -> Skill | None:
+        try:
+            return await self.registry.inner.get(SkillRef(skill_id=skill_id))
+        except SkillNotFoundError:
+            return None
+
+    async def assert_state(self, skill: Skill | None, skill_id: str) -> None:
+        """Assert both stores hold exactly ``skill``, or neither holds the Skill."""
+        assert await self.stored(skill_id) == skill
+        expected = {} if skill is None else {skill_id: dump_skill_yaml(skill)}
+        assert self.source.documents == expected
 
     async def events(self) -> list[FeedbackStatus]:
-        return [event.status for event in await self.feedback.query()]
+        return [event.status for event in await FeedbackManager.query(self.feedback)]
+
+    def approve(self, skill: Skill, key: str | None = None) -> Coroutine[Any, Any, Skill]:
+        return self.manager.approve_skill(
+            ApproveSkillRequest(skill_id=skill.skill_id, idempotency_key=key)
+        )
+
+    def reject(self, skill: Skill, key: str | None = None) -> Coroutine[Any, Any, Skill]:
+        return self.manager.reject_skill(
+            RejectSkillRequest(skill_id=skill.skill_id, feedback="No.", idempotency_key=key)
+        )
 
 
 @pytest.fixture
@@ -66,141 +101,472 @@ async def harness() -> AsyncIterator[Harness]:
     await harness.feedback.aclose()
 
 
-async def test_a_failed_catalog_write_restores_the_previous_document(harness: Harness) -> None:
+def assert_withheld(error: BaseException, cause: type[BaseException]) -> None:
+    """Assert a sanitized error: no secret in its message, the original chained."""
+    assert SECRET not in str(error)
+    assert "withheld" in str(error)
+    assert isinstance(error.__cause__, cause)
+
+
+def revised(skill: Skill) -> Skill:
+    return skill.replace(revision=2, instructions=("Revised.",))
+
+
+# Registration
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["get", "check_put", "read", "save", "saved", "put"],
+    ids=lambda stage: f"fails-at-{stage}",
+)
+async def test_a_failed_update_leaves_both_stores_unchanged(harness: Harness, stage: str) -> None:
     skill = await harness.register(make_skill())
-    original = dict(harness.source.documents)
-    harness.registry.script.fail("put", RuntimeError("catalog down"))
-    with pytest.raises(RuntimeError, match="catalog down"):
-        await harness.register(skill.replace(revision=2, instructions=("Revised.",)))
-    assert harness.source.documents == original
-    assert await harness.current(skill.skill_id) == skill
+    script = (
+        harness.source.script if stage in {"read", "save", "saved"} else harness.registry.script
+    )
+    script.fail(stage, boom())
+    with pytest.raises(SkillManagerError) as caught:
+        await harness.register(revised(skill))
+    assert_withheld(caught.value, OSError)
+    await harness.assert_state(skill, skill.skill_id)
 
 
-async def test_a_failed_catalog_write_deletes_a_new_document(harness: Harness) -> None:
-    harness.registry.script.fail("put", RuntimeError("catalog down"))
-    with pytest.raises(RuntimeError, match="catalog down"):
-        await harness.register(make_skill())
+@pytest.mark.parametrize("stage", ["save", "saved", "put"], ids=lambda s: f"fails-at-{s}")
+async def test_a_failed_creation_leaves_both_stores_empty(harness: Harness, stage: str) -> None:
+    skill = make_skill()
+    script = harness.registry.script if stage == "put" else harness.source.script
+    script.fail(stage, boom())
+    with pytest.raises(SkillManagerError):
+        await harness.register(skill)
+    await harness.assert_state(None, skill.skill_id)
+
+
+async def test_a_registry_write_applied_despite_an_error_completes(harness: Harness) -> None:
+    skill = make_skill()
+    harness.registry.script.fail("put:after", boom())
+    assert await harness.register(skill) == skill
+    await harness.assert_state(skill, skill.skill_id)
+
+
+async def test_a_failed_compensation_reports_both_errors_sanitized(harness: Harness) -> None:
+    skill = await harness.register(make_skill())
+    harness.registry.script.fail("put", boom())
+    harness.source.script.fail("save", None, RuntimeError(SECRET))
+    with pytest.raises(SkillRollbackError) as caught:
+        await harness.register(revised(skill))
+    first, second = caught.value.exceptions
+    assert_withheld(first, OSError)
+    assert_withheld(second, RuntimeError)
+    # The rollback failed, so the new document remains for the operator to reconcile.
+    assert harness.source.documents == {skill.skill_id: dump_skill_yaml(revised(skill))}
+    assert await harness.stored(skill.skill_id) == skill
+
+
+async def test_an_unreadable_registry_outcome_is_a_rollback_error(harness: Harness) -> None:
+    skill = make_skill()
+    harness.registry.script.fail("put", boom())
+    harness.registry.script.fail("get", None, RuntimeError(SECRET))
+    with pytest.raises(SkillRollbackError) as caught:
+        await harness.register(skill)
+    assert [type(error.__cause__) for error in caught.value.exceptions] == [OSError, RuntimeError]
+
+
+async def test_a_document_changed_outside_the_manager_is_a_conflict(harness: Harness) -> None:
+    skill = await harness.register(make_skill())
+    harness.source.documents[skill.skill_id] = dump_skill_yaml(revised(skill))
+    with pytest.raises(SkillConflictError, match="changed outside this manager; call refresh"):
+        await harness.register(skill.replace(revision=3, instructions=("Mine.",)))
+    del harness.source.documents[skill.skill_id]
+    with pytest.raises(SkillConflictError, match="removed outside this manager"):
+        await harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+    assert await harness.stored(skill.skill_id) == skill
+
+
+async def test_a_source_conflict_changes_nothing(harness: Harness) -> None:
+    skill = await harness.register(make_skill())
+    harness.source.script.fail("save", SkillConflictError("raced"))
+    with pytest.raises(SkillConflictError):
+        await harness.register(revised(skill))
+    assert harness.source.script.calls.count("save") == 2
+    await harness.assert_state(skill, skill.skill_id)
+
+
+# Removal
+
+
+@pytest.mark.parametrize(
+    "stage", ["read", "delete", "deleted", "remove"], ids=lambda s: f"fails-at-{s}"
+)
+async def test_a_failed_removal_keeps_both_stores(harness: Harness, stage: str) -> None:
+    skill = await harness.register(make_skill())
+    script = harness.registry.script if stage == "remove" else harness.source.script
+    script.fail(stage, boom())
+    with pytest.raises(SkillManagerError) as caught:
+        await harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+    assert_withheld(caught.value, OSError)
+    await harness.assert_state(skill, skill.skill_id)
+
+
+async def test_a_removal_applied_despite_an_error_completes(harness: Harness) -> None:
+    skill = await harness.register(make_skill())
+    harness.registry.script.fail("remove:after", boom())
+    await harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+    await harness.assert_state(None, skill.skill_id)
+
+
+async def test_a_failed_removal_rollback_is_a_rollback_error(harness: Harness) -> None:
+    skill = await harness.register(make_skill())
+    harness.registry.script.fail("remove", boom())
+    harness.source.script.fail("save", RuntimeError(SECRET))
+    with pytest.raises(SkillRollbackError):
+        await harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
     assert harness.source.documents == {}
-    assert await harness.registry.all(SkillQuery()) == ()
+    assert await harness.stored(skill.skill_id) == skill
 
 
-async def test_a_failed_compensation_reports_both_errors(harness: Harness) -> None:
-    skill = await harness.register(make_skill())
-    original = RuntimeError("catalog down")
-    harness.registry.script.fail("put", original)
-    harness.source.script.fail("save", None, OSError("disk full"))
-    with pytest.raises(SkillRollbackError) as caught:
-        await harness.register(skill.replace(revision=2, instructions=("Revised.",)))
-    assert caught.value.exceptions[0] is original
-    assert isinstance(caught.value.exceptions[1], OSError)
+# Decisions: a failure before the event is closed leaves the Skill pending, the
+# event open, and a retry resumes the same event.
 
 
-async def test_a_failed_document_delete_restores_the_catalog(harness: Harness) -> None:
-    skill = await harness.register(make_skill())
-    harness.source.script.fail("delete", OSError("locked"))
-    with pytest.raises(OSError, match="locked"):
-        await harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
-    assert await harness.current(skill.skill_id) == skill
-    assert skill.skill_id in harness.source.documents
-
-    harness.source.script.fail("delete", OSError("locked"))
-    harness.registry.script.fail("put", RuntimeError("catalog down"))
-    with pytest.raises(SkillRollbackError) as caught:
-        await harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
-    assert isinstance(caught.value.exceptions[0], OSError)
-
-
-async def test_a_failed_lifecycle_save_reverts_and_rejects_the_event(harness: Harness) -> None:
-    pending = await harness.register(make_skill(state=PENDING))
-    harness.source.script.fail("save", OSError("disk full"))
-    with pytest.raises(SkillApprovalError, match="could not be approved") as caught:
-        await harness.manager.approve_skill(ApproveSkillRequest(skill_id=pending.skill_id))
-    assert isinstance(caught.value.__cause__, OSError)
-    assert await harness.current(pending.skill_id) == pending
-    assert harness.source.documents[pending.skill_id] == dump_skill_yaml(pending)
-    assert await harness.events() == [FeedbackStatus.REJECTED]
-
-
-async def test_a_failed_lifecycle_revert_is_a_rollback_error(harness: Harness) -> None:
-    pending = await harness.register(make_skill(state=PENDING))
-    harness.source.script.fail("save", OSError("disk full"))
-    harness.registry.script.fail("replace_lifecycle", None, RuntimeError("catalog down"))
-    with pytest.raises(SkillRollbackError) as caught:
-        await harness.manager.reject_skill(
-            RejectSkillRequest(skill_id=pending.skill_id, feedback="No.")
-        )
-    assert isinstance(caught.value.exceptions[0], OSError)
-    assert await harness.events() == [FeedbackStatus.REJECTED]
-
-
-async def test_an_unrejectable_event_is_a_rollback_error(harness: Harness) -> None:
-    pending = await harness.register(make_skill(state=PENDING))
-    harness.source.script.fail("save", OSError("disk full"))
-    harness.feedback.script.fail("reject", FeedbackStoreError("store down"))
-    with pytest.raises(SkillRollbackError) as caught:
-        await harness.manager.approve_skill(ApproveSkillRequest(skill_id=pending.skill_id))
-    assert isinstance(caught.value.exceptions[0], OSError)
-    assert isinstance(caught.value.exceptions[1], FeedbackStoreError)
-    assert await harness.current(pending.skill_id) == pending
-
-
-@pytest.mark.parametrize(("approve", "operation"), [(True, "resolve"), (False, "reject")])
-async def test_an_unclosed_event_returns_the_skill_to_review(
-    harness: Harness, approve: bool, operation: str
+@pytest.mark.parametrize(
+    ("script", "stage"),
+    [
+        ("feedback", "submit"),
+        ("feedback", "acknowledge"),
+        ("feedback", "mark_handled"),
+        ("source", "read"),
+        ("registry", "replace_lifecycle"),
+        ("source", "save"),
+        ("source", "saved"),
+        ("feedback", "resolve"),
+    ],
+    ids=lambda value: value if value not in {"feedback", "source", "registry"} else "",
+)
+@pytest.mark.parametrize("key", [None, "approve-1"], ids=["no-key", "key"])
+async def test_a_failed_approval_is_resumed_by_a_retry(
+    harness: Harness, script: str, stage: str, key: str | None
 ) -> None:
     pending = await harness.register(make_skill(state=PENDING))
-    harness.feedback.script.fail(operation, FeedbackStoreError("store down"))
-    if approve:
-        decision = harness.manager.approve_skill(ApproveSkillRequest(skill_id=pending.skill_id))
-    else:
-        decision = harness.manager.reject_skill(
-            RejectSkillRequest(skill_id=pending.skill_id, feedback="No.")
-        )
-    error = SkillApprovalError if approve else SkillRejectionError
-    with pytest.raises(error, match="was not closed"):
-        await decision
-    assert await harness.current(pending.skill_id) == pending
-    assert harness.source.documents[pending.skill_id] == dump_skill_yaml(pending)
+    getattr(harness, script).script.fail(stage, boom())
+    with pytest.raises(SkillApprovalError) as caught:
+        await harness.approve(pending, key)
+    assert SECRET not in str(caught.value)
+    await harness.assert_state(pending, pending.skill_id)
+    approved = await harness.approve(pending, key)
+    assert approved.lifecycle.state is ACTIVE
+    await harness.assert_state(approved, pending.skill_id)
+    assert await harness.events() == [FeedbackStatus.RESOLVED]
 
 
-async def test_an_unclosed_event_that_cannot_be_reverted_is_a_rollback_error(
+@pytest.mark.parametrize("stage", ["mark_handled", "saved", "reject"])
+async def test_a_failed_rejection_is_resumed_by_a_retry(harness: Harness, stage: str) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    script = harness.source.script if stage == "saved" else harness.feedback.script
+    script.fail(stage, boom())
+    with pytest.raises(SkillRejectionError):
+        await harness.reject(pending)
+    await harness.assert_state(pending, pending.skill_id)
+    rejected = await harness.reject(pending)
+    assert rejected.lifecycle.state is SkillLifecycleState.REJECTED
+    assert await harness.events() == [FeedbackStatus.REJECTED]
+
+
+async def test_a_closed_event_is_reused_when_the_close_outcome_was_lost(
     harness: Harness,
 ) -> None:
     pending = await harness.register(make_skill(state=PENDING))
-    harness.feedback.script.fail("resolve", FeedbackStoreError("store down"))
-    harness.registry.script.fail("replace_lifecycle", None, RuntimeError("catalog down"))
+    harness.feedback.script.fail("resolve:after", FeedbackStoreError(SECRET))
+    with pytest.raises(SkillApprovalError, match="a retry resumes the decision"):
+        await harness.approve(pending, "approve-1")
+    await harness.assert_state(pending, pending.skill_id)
+    assert await harness.events() == [FeedbackStatus.RESOLVED]
+    approved = await harness.approve(pending, "approve-1")
+    await harness.assert_state(approved, pending.skill_id)
+    assert harness.feedback.script.calls.count("resolve") == 1
+    assert await harness.approve(pending, "approve-1") == approved
+    with pytest.raises(SkillManagerError, match="only a PENDING_APPROVAL Skill"):
+        await harness.approve(pending)
+
+
+async def test_a_failed_decision_rollback_is_a_rollback_error(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    harness.source.script.fail("save", boom())
+    harness.registry.script.fail("replace_lifecycle", None, RuntimeError(SECRET))
     with pytest.raises(SkillRollbackError) as caught:
-        await harness.manager.approve_skill(ApproveSkillRequest(skill_id=pending.skill_id))
-    assert isinstance(caught.value.exceptions[0], FeedbackStoreError)
+        await harness.reject(pending)
+    assert [type(error.__cause__) for error in caught.value.exceptions] == [OSError, RuntimeError]
+
+    # The reverse compare-and-swap failed, so the registry keeps the rejection.
+    stored = await harness.stored(pending.skill_id)
+    assert stored is not None
+    assert stored.lifecycle.state is REJECTED
+    other = await harness.register(make_skill("other", state=PENDING))
+    harness.feedback.script.fail("resolve", FeedbackStoreError(SECRET))
+    harness.registry.script.fail("replace_lifecycle", None, RuntimeError(SECRET))
+    with pytest.raises(SkillRollbackError):
+        await harness.approve(other)
 
 
-async def test_cancelled_mutations_finish_consistently(harness: Harness) -> None:
-    harness.source.save_gate = gate = asyncio.Event()
-    task = asyncio.create_task(harness.register(make_skill(state=PENDING)))
-    await harness.source.save_started.wait()
+async def test_an_applied_lifecycle_change_completes_despite_an_error(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    harness.registry.script.fail("replace_lifecycle:after", boom())
+    approved = await harness.approve(pending)
+    await harness.assert_state(approved, pending.skill_id)
+    assert await harness.events() == [FeedbackStatus.RESOLVED]
+
+
+async def test_an_event_for_a_superseded_revision_is_cancelled(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    reached, release = harness.registry.script.pause("replace_lifecycle")
+    decision = asyncio.create_task(harness.approve(pending))
+    await reached.wait()
+    await harness.registry.inner.put(revised(pending))
+    release.set()
+    with pytest.raises(SkillApprovalError) as caught:
+        await decision
+    assert isinstance(caught.value.__cause__, SkillConflictError)
+    assert await harness.events() == [FeedbackStatus.CANCELLED]
+
+
+async def test_an_uncancellable_superseded_event_is_a_rollback_error(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    reached, release = harness.registry.script.pause("replace_lifecycle")
+    harness.feedback.script.fail("cancel", FeedbackStoreError(SECRET))
+    decision = asyncio.create_task(harness.approve(pending))
+    await reached.wait()
+    await harness.registry.inner.put(revised(pending))
+    release.set()
+    with pytest.raises(SkillRollbackError):
+        await decision
+    assert await harness.events() == [FeedbackStatus.HANDLED]
+
+
+async def test_an_unreadable_registry_leaves_the_event_open(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    harness.source.script.fail("save", boom())
+    harness.registry.script.fail("get", None, RuntimeError(SECRET))
+    with pytest.raises(SkillApprovalError):
+        await harness.approve(pending)
+    assert await harness.events() == [FeedbackStatus.HANDLED]
+    assert (await harness.approve(pending)).lifecycle.state is ACTIVE
+
+
+# Cancellation: a mutation always finishes or compensates before the caller's
+# cancellation is delivered, wherever it arrives.
+
+
+@pytest.mark.parametrize(
+    ("script", "stage"),
+    [
+        ("registry", "check_put"),
+        ("source", "read"),
+        ("source", "save"),
+        ("registry", "put"),
+        ("registry", "put:after"),
+    ],
+)
+async def test_a_cancelled_registration_completes(
+    harness: Harness, script: str, stage: str
+) -> None:
+    skill = make_skill()
+    reached, release = getattr(harness, script).script.pause(stage)
+    task = asyncio.create_task(harness.register(skill))
+    await reached.wait()
     task.cancel()
     await asyncio.sleep(0)
-    gate.set()
+    release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
-    (stored,) = await harness.registry.all(SkillQuery())
-    assert harness.source.documents == {stored.skill_id: dump_skill_yaml(stored)}
+    await harness.assert_state(skill, skill.skill_id)
 
-    harness.source.save_started.clear()
-    harness.source.save_gate = gate = asyncio.Event()
-    task = asyncio.create_task(
-        harness.manager.approve_skill(ApproveSkillRequest(skill_id=stored.skill_id))
-    )
-    await harness.source.save_started.wait()
+
+@pytest.mark.parametrize(
+    ("script", "stage"),
+    [
+        ("feedback", "mark_handled"),
+        ("registry", "replace_lifecycle"),
+        ("source", "save"),
+        ("feedback", "resolve"),
+    ],
+)
+async def test_a_cancelled_approval_completes(harness: Harness, script: str, stage: str) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    reached, release = getattr(harness, script).script.pause(stage)
+    task = asyncio.create_task(harness.approve(pending))
+    await reached.wait()
     task.cancel()
     await asyncio.sleep(0)
-    gate.set()
+    release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
     (active,) = await harness.registry.all(SkillQuery())
-    assert active.lifecycle.state is SkillLifecycleState.ACTIVE
-    assert harness.source.documents == {active.skill_id: dump_skill_yaml(active)}
+    assert active.lifecycle.state is ACTIVE
+    await harness.assert_state(active, pending.skill_id)
     assert await harness.events() == [FeedbackStatus.RESOLVED]
+
+
+@pytest.mark.parametrize("stage", ["delete", "remove"])
+async def test_a_cancelled_removal_completes(harness: Harness, stage: str) -> None:
+    skill = await harness.register(make_skill())
+    script = harness.registry.script if stage == "remove" else harness.source.script
+    reached, release = script.pause(stage)
+    task = asyncio.create_task(
+        harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+    )
+    await reached.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await harness.assert_state(None, skill.skill_id)
+
+
+async def test_cancellation_raised_by_a_store_is_compensated(harness: Harness) -> None:
+    skill = await harness.register(make_skill())
+    harness.source.script.fail("saved", asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await harness.register(revised(skill))
+    await harness.assert_state(skill, skill.skill_id)
+
+    harness.registry.script.fail("put:after", asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await harness.register(revised(skill))
+    await harness.assert_state(revised(skill), skill.skill_id)
+
+    harness.registry.script.fail("put", boom())
+    harness.source.script.fail("save", None, asyncio.CancelledError())
+    with pytest.raises(SkillRollbackError) as caught:
+        await harness.register(skill.replace(revision=3, instructions=("Third.",)))
+    assert isinstance(caught.value.exceptions[1].__cause__, asyncio.CancelledError)
+
+
+async def test_a_cancelled_but_applied_decision_closes_its_event(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    harness.registry.script.fail("replace_lifecycle:after", asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await harness.approve(pending)
+    (active,) = await harness.registry.all(SkillQuery())
+    assert active.lifecycle.state is ACTIVE
+    await harness.assert_state(active, pending.skill_id)
+    assert await harness.events() == [FeedbackStatus.RESOLVED]
+
+
+async def test_a_cancelled_close_makes_the_skill_pending_again(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    harness.feedback.script.fail("resolve", asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await harness.approve(pending)
+    await harness.assert_state(pending, pending.skill_id)
+    assert (await harness.approve(pending)).lifecycle.state is ACTIVE
+    assert await harness.events() == [FeedbackStatus.RESOLVED]
+
+
+async def test_a_cancelled_but_applied_removal_completes(harness: Harness) -> None:
+    skill = await harness.register(make_skill())
+    harness.registry.script.fail("remove:after", asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+    await harness.assert_state(None, skill.skill_id)
+
+
+async def test_a_failed_removal_without_a_source_keeps_the_registry() -> None:
+    registry = FlakyRegistry()
+    async with SkillManager(SkillManagerSetup(registry=registry)) as manager:
+        skill = await manager.register_skill(RegisterSkillRequest(skill=make_skill()))
+        registry.script.fail("remove", boom())
+        with pytest.raises(SkillManagerError):
+            await manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+        assert await registry.inner.get(SkillRef(skill_id=skill.skill_id)) == skill
+
+
+async def test_a_removal_with_an_unreadable_outcome_is_a_rollback_error(harness: Harness) -> None:
+    skill = await harness.register(make_skill())
+    harness.registry.script.fail("remove", boom())
+    # The removal reads the Skill once, then cannot read the outcome of the failed write.
+    harness.registry.script.fail("get", None, RuntimeError(SECRET))
+    with pytest.raises(SkillRollbackError):
+        await harness.manager.remove_skill(RemoveSkillRequest(skill_id=skill.skill_id))
+    # The outcome is unknown, so the deleted document is not restored blindly.
+    assert harness.source.documents == {}
+
+
+async def test_a_resumed_closed_decision_that_fails_again_keeps_its_event(
+    harness: Harness,
+) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    harness.feedback.script.fail("resolve:after", FeedbackStoreError(SECRET))
+    with pytest.raises(SkillApprovalError):
+        await harness.approve(pending, "approve-1")
+    harness.source.script.fail("save", boom())
+    with pytest.raises(SkillApprovalError, match="could not be approved"):
+        await harness.approve(pending, "approve-1")
+    await harness.assert_state(pending, pending.skill_id)
+    assert await harness.events() == [FeedbackStatus.RESOLVED]
+    assert (await harness.approve(pending, "approve-1")).lifecycle.state is ACTIVE
+
+
+async def test_a_retry_with_another_decision_submits_a_new_event(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    harness.source.script.fail("save", boom())
+    with pytest.raises(SkillRejectionError):
+        await harness.reject(pending)
+    rejected = await harness.manager.reject_skill(
+        RejectSkillRequest(skill_id=pending.skill_id, feedback="Different reason.")
+    )
+    assert rejected.governance.reason == "Different reason."
+    statuses = await harness.events()
+    assert sorted(statuses) == sorted([FeedbackStatus.HANDLED, FeedbackStatus.REJECTED])
+
+
+async def test_an_unverifiable_replay_is_reported(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    await harness.approve(pending, "approve-1")
+    harness.feedback.script.fail("query", FeedbackStoreError(SECRET))
+    with pytest.raises(SkillApprovalError, match="checked for a replay") as caught:
+        await harness.approve(pending, "approve-1")
+    assert SECRET not in str(caught.value)
+
+
+async def test_only_errors_raised_by_the_package_keep_their_message() -> None:
+    # Constructed, never raised by package code: the message is withheld.
+    constructed = SkillConflictError(f"copied from {SECRET}")
+    assert_withheld(api._sanitize(constructed), SkillConflictError)
+
+    async def refused() -> None:
+        SaveSkillDocumentRequest(
+            skill_id=make_skill().skill_id, document="new", expected="old"
+        ).plan(StoredSkillDocument(content="other"))
+
+    # A group of package errors, one of them a wrapped cancellation, is kept as is.
+    with pytest.raises(SkillRollbackError) as caught:
+        await api._undo(asyncio.CancelledError(), refused())
+    assert api._sanitize(caught.value) is caught.value
+
+
+# Concurrency and shutdown
+
+
+async def test_independent_managers_cannot_overwrite_each_other() -> None:
+    source, registry = MemorySource(), FlakyRegistry()
+    first = SkillManager(SkillManagerSetup(sources=(source,), registry=registry))
+    second = SkillManager(SkillManagerSetup(sources=(source,), registry=registry))
+    async with first, second:
+        skill = await first.register_skill(RegisterSkillRequest(skill=make_skill()))
+        await second.list_skills(SkillQuery())
+        reached, release = source.script.pause("save")
+        stale = asyncio.create_task(
+            first.register_skill(RegisterSkillRequest(skill=revised(skill)))
+        )
+        await reached.wait()
+        newer = skill.replace(revision=3, instructions=("Newer.",))
+        await second.register_skill(RegisterSkillRequest(skill=newer))
+        release.set()
+        with pytest.raises(SkillConflictError):
+            await stale
+        assert source.documents == {skill.skill_id: dump_skill_yaml(newer)}
+        assert await registry.get(SkillRef(skill_id=skill.skill_id)) == newer
 
 
 async def test_concurrent_approve_and_remove_have_one_winner() -> None:
@@ -229,9 +595,9 @@ async def test_concurrent_approve_and_remove_have_one_winner() -> None:
 
 
 async def test_aclose_waits_for_running_operations_and_is_idempotent(harness: Harness) -> None:
-    harness.source.save_gate = gate = asyncio.Event()
+    reached, gate = harness.source.script.pause("save")
     task = asyncio.create_task(harness.register(make_skill()))
-    await harness.source.save_started.wait()
+    await reached.wait()
     closing = asyncio.create_task(harness.manager.aclose())
     await asyncio.sleep(0)
     with pytest.raises(SkillManagerClosedError):

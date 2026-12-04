@@ -346,3 +346,72 @@ async def test_operations_after_aclose_are_rejected() -> None:
         await provider.discover(ask(""))
     await provider.aclose()
     await engine.close()
+
+
+def gate(
+    monkeypatch: pytest.MonkeyPatch, target: object, name: str
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold calls of ``target.name`` until released; return ``(started, release)``."""
+    started, release = asyncio.Event(), asyncio.Event()
+    original = getattr(target, name)
+
+    async def held(*args: Any) -> Any:
+        started.set()
+        await release.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(target, name, held)
+    return started, release
+
+
+@pytest.mark.parametrize("operation", ["retrieve", "ingest"])
+async def test_aclose_waits_for_running_operations_before_closing_the_engine(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    provider = RetrievalLoomDiscoveryProvider()
+    if operation == "retrieve":
+        await provider.index(catalog(*CATALOG))
+    started, release = gate(monkeypatch, provider.engine, operation)
+    running = asyncio.create_task(
+        provider.discover(ask("ticket"))
+        if operation == "retrieve"
+        else provider.index(catalog(*CATALOG))
+    )
+    await started.wait()
+    closing = asyncio.create_task(provider.aclose())
+    await asyncio.sleep(0.01)
+    assert not closing.done()
+    assert provider.engine.state.value != "closed"
+    release.set()
+    result = await running
+    await closing
+    assert result == ([TICKET] if operation == "retrieve" else None)
+    assert provider.engine.state.value == "closed"
+
+
+async def test_a_cancelled_discovery_does_not_block_aclose(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = RetrievalLoomDiscoveryProvider()
+    await provider.index(catalog(*CATALOG))
+    started, _ = gate(monkeypatch, provider.engine, "retrieve")
+    running = asyncio.create_task(provider.discover(ask("ticket")))
+    await started.wait()
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    await asyncio.wait_for(provider.aclose(), timeout=5)
+    assert provider.engine.state.value == "closed"
+
+
+async def test_an_engine_close_failure_is_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = RetrievalLoomDiscoveryProvider()
+
+    async def fail() -> None:
+        raise RuntimeError("postgresql://admin:hunter2@vectors")
+
+    monkeypatch.setattr(provider.engine, "close", fail)
+    with pytest.raises(SkillDiscoveryError, match="failed to close: RuntimeError") as caught:
+        await provider.aclose()
+    assert "hunter2" not in str(caught.value)
+    await provider.aclose()
+    with pytest.raises(SkillDiscoveryError, match="closed"):
+        await provider.discover(ask("ticket"))

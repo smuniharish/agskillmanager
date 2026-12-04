@@ -9,15 +9,18 @@ from uuid import uuid4
 
 import pytest
 from psycopg import OperationalError, errors, sql
+from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 from pydantic import ValidationError
 
 from skill_manager import (
     ApproveSkillRequest,
+    DeleteSkillDocumentRequest,
     LifecycleTransition,
     LoadSkillRequest,
     RegisterSkillRequest,
+    SaveSkillDocumentRequest,
     SkillConflictError,
     SkillLifecycleState,
     SkillLookup,
@@ -26,6 +29,9 @@ from skill_manager import (
     SkillNotFoundError,
     SkillRef,
     SkillSourceError,
+    SkillSourceLimitError,
+    SourceLimits,
+    dump_skill_yaml,
 )
 from skill_manager.postgres import (
     PostgresSkillRegistry,
@@ -103,13 +109,15 @@ class TestPostgresRegistry(SkillRegistryContract):
 class TestPostgresSource(SkillSourceContract):
     loop_factory = asyncio.SelectorEventLoop
 
-    async def make_source(self) -> PostgresSkillSource:
+    async def make_source(self, limits: SourceLimits) -> PostgresSkillSource:
         source = OwnedSource(
             PostgresSkillSourceConfig(
                 pool=await open_pool(),
                 table=f"test_source_{uuid4().hex}",
                 source_id="db",
                 owns_pool=True,
+                max_documents=limits.max_documents,
+                max_document_bytes=limits.max_document_bytes,
             )
         )
         await source.ensure_schema()
@@ -156,21 +164,22 @@ async def test_borrowed_pool_is_not_closed() -> None:
     await pool.close()
 
 
-@needs_database
 def test_errors_never_reveal_the_connection_string() -> None:
     secret = "hunter2-" + uuid4().hex
-    assert DSN
-    dsn = DSN.replace("postgres:postgres@", f"postgres:{secret}@")
+    # Nothing listens on port 1, so the failure never depends on server auth rules.
+    dsn = make_conninfo(host="127.0.0.1", port=1, user="agsm", password=secret, dbname="agsm")
 
     async def main() -> None:
         pool = AsyncConnectionPool(dsn, open=False, timeout=1)
         await pool.open()
         registry = PostgresSkillRegistry(PostgresSkillRegistryConfig(pool=pool, owns_pool=True))
-        with pytest.raises(SkillSourceError) as caught:
-            await registry.get(SkillRef(skill_id=make_skill().skill_id))
-        assert str(caught.value) == "PostgreSQL Skill registry operation failed: PoolTimeout"
-        assert secret not in repr(caught.value)
-        await registry.aclose()
+        try:
+            with pytest.raises(SkillSourceError) as caught:
+                await registry.get(SkillRef(skill_id=make_skill().skill_id))
+            assert str(caught.value) == "PostgreSQL Skill registry operation failed: PoolTimeout"
+            assert secret not in repr(caught.value)
+        finally:
+            await registry.aclose()
         await registry.aclose()
         assert pool.closed
 
@@ -306,8 +315,14 @@ def test_a_2x_table_is_upgraded_in_place() -> None:
     run(scenario)
 
 
+def save(skill: Skill, expected: str | None = None) -> SaveSkillDocumentRequest:
+    return SaveSkillDocumentRequest(
+        skill_id=skill.skill_id, document=dump_skill_yaml(skill), expected=expected
+    )
+
+
 @needs_database
-def test_source_limits() -> None:
+def test_source_limits_are_enforced_before_writing_and_on_read() -> None:
     async def scenario(pool: AsyncConnectionPool[Any]) -> None:
         table = f"test_limits_{uuid4().hex}"
         source = OwnedSource(
@@ -318,18 +333,106 @@ def test_source_limits() -> None:
         await source.ensure_schema()
         try:
             small, large = make_skill("small"), make_skill("large", description="x" * 700)
-            await source.save(small)
-            await source.save(large)
-            snapshot = await source.load()
-            assert list(snapshot.documents) == [small.skill_id]
-            assert "600-byte" in snapshot.errors[large.skill_id]
-            await source.save(make_skill("third"))
+            huge = make_skill("huge")
+            await source.save(save(small))
+            with pytest.raises(SkillSourceLimitError, match="600-byte"):
+                await source.save(save(large))
+            await source.save(save(make_skill("second")))
+            with pytest.raises(SkillSourceLimitError, match="2 documents"):
+                await source.save(save(make_skill("third")))
+            # Replacing a stored document is allowed at capacity.
+            changed = small.replace(instructions=("Changed.",))
+            await source.save(save(changed, dump_skill_yaml(small)))
+            assert await source.read(SkillRef(skill_id=small.skill_id)) == dump_skill_yaml(changed)
+            # Rows written by other tools are still bounded when read.
+            async with pool.connection() as connection:
+                await connection.execute(
+                    sql.SQL(
+                        "INSERT INTO {} (source_id, skill_id, document) VALUES (%s, %s, %s)"
+                    ).format(sql.Identifier(table)),
+                    (source.source_id, huge.skill_id, "x" * 700),
+                )
+            with pytest.raises(SkillSourceError, match="600-byte"):
+                await source.read(SkillRef(skill_id=huge.skill_id))
             with pytest.raises(SkillSourceError, match="more than 2 documents"):
                 await source.load()
+            wider = PostgresSkillSource(
+                PostgresSkillSourceConfig(
+                    pool=pool, table=table, max_document_bytes=600, max_documents=3
+                )
+            )
+            snapshot = await wider.load()
+            assert "600-byte" in snapshot.errors[huge.skill_id]
+            assert len(snapshot.documents) == 2
         finally:
             await source.aclose()
         with pytest.raises(SkillSourceError, match="cannot load"):
             await source.load()
+
+    run(scenario)
+
+
+@needs_database
+def test_stale_writers_cannot_overwrite_newer_documents() -> None:
+    async def scenario(pool: AsyncConnectionPool[Any]) -> None:
+        table = f"test_stale_{uuid4().hex}"
+        first = OwnedSource(PostgresSkillSourceConfig(pool=pool, table=table))
+        second = PostgresSkillSource(PostgresSkillSourceConfig(pool=pool, table=table))
+        await first.ensure_schema()
+        try:
+            base = make_skill()
+            await first.save(save(base))
+            # Re-saving the stored document is an idempotent no-op ...
+            await second.save(save(base))
+            # ... but creating over a document that exists is a conflict.
+            with pytest.raises(SkillConflictError):
+                await second.save(save(base.replace(instructions=("Other.",))))
+            newer = base.replace(instructions=("Newer.",))
+            await first.save(save(newer, dump_skill_yaml(base)))
+            with pytest.raises(SkillConflictError):
+                await second.save(
+                    save(base.replace(instructions=("Stale.",)), dump_skill_yaml(base))
+                )
+            with pytest.raises(SkillConflictError):
+                await second.delete(
+                    DeleteSkillDocumentRequest(
+                        skill_id=base.skill_id, expected=dump_skill_yaml(base)
+                    )
+                )
+            assert await first.read(SkillRef(skill_id=base.skill_id)) == dump_skill_yaml(newer)
+            await second.delete(
+                DeleteSkillDocumentRequest(skill_id=base.skill_id, expected=dump_skill_yaml(newer))
+            )
+            assert await first.read(SkillRef(skill_id=base.skill_id)) is None
+        finally:
+            await first.aclose()
+
+    run(scenario)
+
+
+@needs_database
+def test_concurrent_inserts_never_exceed_capacity() -> None:
+    async def scenario(pool: AsyncConnectionPool[Any]) -> None:
+        table = f"test_capacity_{uuid4().hex}"
+        owner = OwnedSource(PostgresSkillSourceConfig(pool=pool, table=table, max_documents=3))
+        await owner.ensure_schema()
+        writers = [
+            PostgresSkillSource(PostgresSkillSourceConfig(pool=pool, table=table, max_documents=3))
+            for _ in range(8)
+        ]
+        try:
+            outcomes = await asyncio.gather(
+                *(
+                    writer.save(save(make_skill(f"skill-{index}")))
+                    for index, writer in enumerate(writers)
+                ),
+                return_exceptions=True,
+            )
+            assert outcomes.count(None) == 3
+            assert all(isinstance(o, SkillSourceLimitError) for o in outcomes if o is not None)
+            assert len((await owner.load()).documents) == 3
+        finally:
+            await owner.aclose()
 
     run(scenario)
 

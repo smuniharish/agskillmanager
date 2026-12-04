@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from skill_manager import SkillRegistry, SkillSource
+from skill_manager import SkillRegistry, SkillSource, SourceLimits
 from skill_manager.testing import SkillRegistryContract, SkillSourceContract
 
 if TYPE_CHECKING:
@@ -20,8 +20,8 @@ if TYPE_CHECKING:
 LOOP_FACTORY = asyncio.SelectorEventLoop if sys.platform == "win32" else None
 
 
-async def _build(factory: Callable[[], Any], expected: type) -> Any:
-    result = factory()
+async def _build(factory: Callable[..., Any], expected: type, *arguments: Any) -> Any:
+    result = factory(*arguments)
     if inspect.isawaitable(result):
         result = await result
     if not isinstance(result, expected):
@@ -29,7 +29,7 @@ async def _build(factory: Callable[[], Any], expected: type) -> Any:
     return result
 
 
-def _contract(factory: Callable[[], Any], *, registry: bool) -> object:
+def _contract(factory: Callable[..., Any], *, registry: bool) -> object:
     if registry:
 
         class RegistryContract(SkillRegistryContract):
@@ -43,15 +43,18 @@ def _contract(factory: Callable[[], Any], *, registry: bool) -> object:
     class SourceContract(SkillSourceContract):
         loop_factory = LOOP_FACTORY
 
-        async def make_source(self) -> SkillSource:
-            return await _build(factory, SkillSource)
+        async def make_source(self, limits: SourceLimits) -> SkillSource:
+            return await _build(factory, SkillSource, limits)
 
     return SourceContract()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("factory", help="module:factory returning a new empty source or registry")
+    parser.add_argument(
+        "factory",
+        help="module:factory returning a new empty registry, or a source given its SourceLimits",
+    )
     parser.add_argument("--path", type=Path, help="directory containing the factory module")
     parser.add_argument("--registry", action="store_true", help="run SkillRegistryContract instead")
     args = parser.parse_args()

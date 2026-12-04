@@ -6,14 +6,25 @@ generation. The package does not authenticate reviewers.
 
 - YAML is parsed with a strict safe loader: duplicate keys are rejected at any
   depth and document size is bounded (`max_document_bytes`).
-- Filesystem sources refuse symbolic links, non-regular files and path escapes,
-  bound the number of documents (`max_documents`) and write atomically.
+- Filesystem sources open files without following symbolic links, refuse links,
+  non-regular files, path escapes and files swapped between listing and reading,
+  and write atomically under a directory lock.
+- Document size and count limits are enforced before every write, so storage
+  never holds a document that cannot be loaded.
+- Every value crossing a trust boundary is validated: models revalidate
+  instances, so a generator or validator returning `model_construct`-built,
+  invalid nested models is refused.
 - Credential-like keys (`api_key`, `token`, `password`, `authorization`,
   `secret`, ...) are rejected at any nesting depth in request and feedback
   metadata, generation context and prompt names.
 - Approvals are bound to the Skill's `skill_id`, `revision` and `content_digest`;
   approval evidence is re-verified on every load and never covers changed content.
-  Unverifiable agent approvals are demoted to review, never trusted.
+  Unverifiable agent approvals are demoted to review, never trusted. Rejection
+  evidence of loaded `REJECTED` documents is verified against the feedback store;
+  fabricated or mismatched evidence is refused.
+- Error messages of injected components and third-party libraries are withheld
+  from callers, `source_errors`, logs and events; the original error stays chained
+  as `__cause__`.
 - Discovery provider results are re-checked by the manager: only `ACTIVE` catalog
   Skills, deduplicated and capped at `top_k`, are returned.
 - Dependency resolution is bounded by `dependency_max_steps`, so adversarial

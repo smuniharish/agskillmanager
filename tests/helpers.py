@@ -28,6 +28,7 @@ from skill_manager import (
     SkillRegistry,
     SkillSource,
     SkillSourceSnapshot,
+    StoredSkillDocument,
     dump_skill_yaml,
 )
 
@@ -38,10 +39,18 @@ if TYPE_CHECKING:
         CloseFeedbackRequest,
         FeedbackEvent,
         FeedbackIdRequest,
+        FeedbackQuery,
         SubmitFeedbackRequest,
     )
 
-    from skill_manager import LifecycleTransition, SkillLookup, SkillQuery, SkillRef
+    from skill_manager import (
+        DeleteSkillDocumentRequest,
+        LifecycleTransition,
+        SaveSkillDocumentRequest,
+        SkillLookup,
+        SkillQuery,
+        SkillRef,
+    )
 
 REJECTION_EVENT = "00000000-0000-4000-8000-000000000001"
 
@@ -96,16 +105,31 @@ def capability(name: str, capability_id: str | None = None) -> Capability:
 class Script:
     """Per-operation failures: a persistent error, or a queue consumed one call at a time.
 
-    A queued ``None`` lets that call succeed.
+    A queued ``None`` lets that call succeed. `pause` blocks the next call of an
+    operation until it is released, so a test can cancel or race it there.
     """
 
     def __init__(self) -> None:
-        self.always: dict[str, Exception] = {}
-        self.queued: dict[str, list[Exception | None]] = {}
+        self.always: dict[str, BaseException] = {}
+        self.queued: dict[str, list[BaseException | None]] = {}
+        self.paused: dict[str, tuple[asyncio.Event, asyncio.Event]] = {}
         self.calls: list[str] = []
 
-    def fail(self, operation: str, *outcomes: Exception | None) -> None:
+    def fail(self, operation: str, *outcomes: BaseException | None) -> None:
         self.queued.setdefault(operation, []).extend(outcomes)
+
+    def pause(self, operation: str) -> tuple[asyncio.Event, asyncio.Event]:
+        """Return ``(reached, release)`` events for the next call of ``operation``."""
+        gate = asyncio.Event(), asyncio.Event()
+        self.paused[operation] = gate
+        return gate
+
+    async def enter(self, operation: str) -> None:
+        gate = self.paused.pop(operation, None)
+        if gate is not None:
+            gate[0].set()
+            await gate[1].wait()
+        self.check(operation)
 
     def check(self, operation: str) -> None:
         self.calls.append(operation)
@@ -124,7 +148,8 @@ class MemorySource(SkillSource):
     """A dictionary-backed source, keyed by locator, whose operations can be made to fail.
 
     New Skills are stored under their Skill ID; a Skill already stored under another
-    locator is rewritten in place.
+    locator is rewritten in place. Script ``save`` or ``delete`` to fail before the
+    write, and ``saved`` or ``deleted`` to fail after it was applied.
     """
 
     def __init__(
@@ -134,8 +159,6 @@ class MemorySource(SkillSource):
         self.documents: dict[str, str] = dict(documents or {})
         self.errors: dict[str, str] = {}
         self.script = Script()
-        self.save_started = asyncio.Event()
-        self.save_gate: asyncio.Event | None = None
         self.closed = False
 
     @property
@@ -152,19 +175,26 @@ class MemorySource(SkillSource):
         self.documents[locator or skill.skill_id] = dump_skill_yaml(skill)
 
     async def load(self) -> SkillSourceSnapshot:
-        self.script.check("load")
+        await self.script.enter("load")
         return SkillSourceSnapshot(documents=self.documents, errors=self.errors)
 
-    async def save(self, skill: Skill) -> None:
-        self.save_started.set()
-        if self.save_gate is not None:
-            await self.save_gate.wait()
-        self.script.check("save")
-        self.documents[self._locator(skill.skill_id)] = dump_skill_yaml(skill)
+    async def read(self, ref: SkillRef) -> str | None:
+        await self.script.enter("read")
+        return self.documents.get(self._locator(ref.skill_id))
 
-    async def delete(self, ref: SkillRef) -> None:
-        self.script.check("delete")
-        self.documents.pop(self._locator(ref.skill_id), None)
+    async def save(self, request: SaveSkillDocumentRequest) -> None:
+        await self.script.enter("save")
+        locator = self._locator(request.skill_id)
+        if request.plan(StoredSkillDocument(content=self.documents.get(locator))):
+            self.documents[locator] = request.document
+        await self.script.enter("saved")
+
+    async def delete(self, request: DeleteSkillDocumentRequest) -> None:
+        await self.script.enter("delete")
+        locator = self._locator(request.skill_id)
+        if request.plan(StoredSkillDocument(content=self.documents.get(locator))):
+            del self.documents[locator]
+        await self.script.enter("deleted")
 
     async def aclose(self) -> None:
         self.closed = True
@@ -191,15 +221,16 @@ class FlakyRegistry(SkillRegistry):
         await self._everyone.wait()
 
     async def put(self, skill: Skill) -> None:
-        self.script.check("put")
+        await self.script.enter("put")
         await self.inner.put(skill)
+        await self.script.enter("put:after")
 
     async def check_put(self, skill: Skill) -> None:
-        self.script.check("check_put")
+        await self.script.enter("check_put")
         await self.inner.check_put(skill)
 
     async def get(self, ref: SkillRef) -> Skill:
-        self.script.check("get")
+        await self.script.enter("get")
         skill = await self.inner.get(ref)
         await self._gate()
         return skill
@@ -208,16 +239,18 @@ class FlakyRegistry(SkillRegistry):
         return await self.inner.by_name(lookup)
 
     async def all(self, query: SkillQuery) -> tuple[Skill, ...]:
-        self.script.check("all")
+        await self.script.enter("all")
         return await self.inner.all(query)
 
     async def remove(self, skill: Skill) -> None:
-        self.script.check("remove")
+        await self.script.enter("remove")
         await self.inner.remove(skill)
+        await self.script.enter("remove:after")
 
     async def replace_lifecycle(self, transition: LifecycleTransition) -> None:
-        self.script.check("replace_lifecycle")
+        await self.script.enter("replace_lifecycle")
         await self.inner.replace_lifecycle(transition)
+        await self.script.enter("replace_lifecycle:after")
 
     async def aclose(self) -> None:
         self.closed = True
@@ -232,23 +265,39 @@ class FlakyFeedback(FeedbackManager):
         self.closed = False
 
     async def submit(self, request: SubmitFeedbackRequest) -> FeedbackEvent:
-        self.script.check("submit")
+        await self.script.enter("submit")
         return await super().submit(request)
 
     async def acknowledge(self, request: FeedbackIdRequest) -> FeedbackEvent:
-        self.script.check("acknowledge")
+        await self.script.enter("acknowledge")
         return await super().acknowledge(request)
 
+    async def mark_handled(self, request: FeedbackIdRequest) -> FeedbackEvent:
+        await self.script.enter("mark_handled")
+        return await super().mark_handled(request)
+
+    async def cancel(self, request: CloseFeedbackRequest) -> FeedbackEvent:
+        await self.script.enter("cancel")
+        return await super().cancel(request)
+
+    async def query(self, query: FeedbackQuery | None = None) -> Sequence[FeedbackEvent]:
+        await self.script.enter("query")
+        return await super().query(query)
+
     async def resolve(self, request: CloseFeedbackRequest) -> FeedbackEvent:
-        self.script.check("resolve")
-        return await super().resolve(request)
+        await self.script.enter("resolve")
+        event = await super().resolve(request)
+        await self.script.enter("resolve:after")
+        return event
 
     async def reject(self, request: CloseFeedbackRequest) -> FeedbackEvent:
-        self.script.check("reject")
-        return await super().reject(request)
+        await self.script.enter("reject")
+        event = await super().reject(request)
+        await self.script.enter("reject:after")
+        return event
 
     async def get(self, request: FeedbackIdRequest) -> FeedbackEvent | None:
-        self.script.check("get")
+        await self.script.enter("get")
         return await super().get(request)
 
     async def aclose(self) -> None:

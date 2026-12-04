@@ -27,7 +27,15 @@ class SkillManagerConfig(BaseModel):
         allow_agent_skill_creation: Accept agent-generated Skills at all.
         require_human_approval: Hold agent-generated Skills in
             ``PENDING_APPROVAL`` until a reviewer approves them.
-        max_document_bytes: Largest Skill YAML document a source may supply.
+        retain_unverified_rejections: Trust policy for loaded ``REJECTED``
+            documents whose rejection event is not in the feedback store, or
+            cannot be read from it. False (the default) excludes them and
+            reports them in `SkillManager.source_errors`; True keeps them
+            for audit and logs and emits ``skill.rejection.unverified``.
+            Evidence that exists but does not match the revision is always
+            refused.
+        max_document_bytes: Largest Skill YAML document a source may supply
+            or the manager may write.
         capability_candidate_limit: Candidates requested from
             `MCPRuntime.retrieve` per required capability name.
         capability_concurrency: Capability names resolved at the same time
@@ -49,6 +57,7 @@ class SkillManagerConfig(BaseModel):
 
     allow_agent_skill_creation: bool = True
     require_human_approval: bool = False
+    retain_unverified_rejections: bool = False
     max_document_bytes: int = Field(default=1_000_000, ge=1)
     capability_candidate_limit: int = Field(default=50, ge=1, le=1000)
     capability_concurrency: int = Field(default=8, ge=1, le=256)

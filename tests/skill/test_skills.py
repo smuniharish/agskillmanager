@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from skills_ref import read_properties, validate
 
-from skill_manager import SkillGenerationRequest, SkillSource
+from skill_manager import SkillGenerationRequest, SkillSource, SourceLimits
 from skill_manager.testing import SkillSourceContract
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -69,8 +69,8 @@ async def test_generator_template() -> None:
 
 
 class TestSourceTemplate(SkillSourceContract):
-    async def make_source(self) -> SkillSource:
+    async def make_source(self, limits: SourceLimits) -> SkillSource:
         namespace = runpy.run_path(
             str(SKILLS / "agskillmanager-extend" / "assets" / "source_template.py")
         )
-        return namespace["MemorySkillSource"]()
+        return namespace["MemorySkillSource"](limits)
