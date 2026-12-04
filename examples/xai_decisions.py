@@ -1,15 +1,31 @@
-"""Collect and explain Skill generation and bundle decisions with agxai."""
+"""Record and explain the AGXAI evidence of governed Skill operations.
+
+AGXAI evidence is mandatory: every governed operation records evidence and a
+decision linked to it. This example injects a strict runtime whose plugin keeps
+the artifacts in memory; production deployments use a plugin that persists them.
+"""
 
 import asyncio
 
 from _shared import SampleGenerator, show
-from agxai import ExplanationRequest, XAIRuntime
+from agxai import ExplanationRequest, FailureMode, XAIConfig, XAIRuntime
 
-from skill_manager import BuildBundleRequest, GenerateSkillRequest, SkillManager, SkillManagerSetup
+from skill_manager import (
+    BuildBundleRequest,
+    GenerateSkillRequest,
+    InMemorySkillEvidence,
+    SkillManager,
+    SkillManagerSetup,
+)
 
 
 async def main() -> None:
-    runtime = XAIRuntime()
+    evidence = InMemorySkillEvidence()
+    runtime = XAIRuntime(
+        XAIConfig(failure_mode=FailureMode.STRICT),
+        application_id="xai-example",
+        plugins=(evidence,),
+    )
     try:
         with runtime.collect_runs() as runs:
             async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
@@ -23,6 +39,7 @@ async def main() -> None:
                     ExplanationRequest(decision_id=decision.id), run=run
                 )
                 show("Decision explanation", explanation.model_dump(mode="json"))
+        show("Evidence artifacts kept", len(evidence.artifacts))
     finally:
         await runtime.close()
 

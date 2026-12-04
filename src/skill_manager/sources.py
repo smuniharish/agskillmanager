@@ -40,13 +40,21 @@ DEFAULT_MAX_DOCUMENT_BYTES = 1_000_000
 class SkillSourceSnapshot(BaseModel):
     """The result of one `SkillSource.load`.
 
+    `SkillManager` revalidates every snapshot, including instances built with
+    ``model_construct``; an invalid one fails only its own source. It exposes
+    the locators and reasons of the package's own sources, and replaces those
+    of custom sources with a digest of the locator and a fixed reason, so a
+    custom source cannot leak a secret through them.
+
     Attributes:
         documents: Locator to YAML text of every readable document.
         errors: Locator to a non-secret reason for every document that could
             not be read; one bad document never hides the others.
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", hide_input_in_errors=True, revalidate_instances="always"
+    )
 
     documents: Annotated[Mapping[str, str], FREEZE] = Field(default_factory=FrozenDict)
     errors: Annotated[Mapping[str, str], FREEZE] = Field(default_factory=FrozenDict)
@@ -270,6 +278,23 @@ class _Entry(NamedTuple):
     skill_id: str | None
 
 
+class _Located(NamedTuple):
+    """Where a Skill's document is, read with the directory lock held.
+
+    Attributes:
+        path: The file holding the document, or ``<skill_id>.yaml`` when there is none.
+        text: The stored document, or None.
+        occupied: Whether ``path`` exists but holds something else, so a new
+            document cannot be created there.
+        stored_documents: Documents in the directory, counted when it was scanned.
+    """
+
+    path: Path
+    text: str | None
+    occupied: bool = False
+    stored_documents: int = 0
+
+
 class FilesystemSkillSource(SkillSource):
     """Read and atomically write ``*.yaml`` and ``*.yml`` files in one directory.
 
@@ -287,8 +312,15 @@ class FilesystemSkillSource(SkillSource):
     are not coordinated; their changes are detected as conflicts only when
     they change a document a manager is about to write.
 
-    New Skills are written to ``<skill_id>.yaml``; a Skill loaded from another
-    file name is rewritten in place.
+    A Skill's document is found by its ``skill_id`` field, under any file
+    name, without a preceding `load`: the file named by the last load and
+    ``<skill_id>.yaml`` are checked first, then the directory is scanned,
+    re-reading only files whose inode, size or modification time changed.
+    Existing documents are rewritten and deleted in place; new Skills are
+    written to ``<skill_id>.yaml``. A Skill defined by two files is a
+    conflict that must be repaired by hand, and a new Skill whose
+    ``<skill_id>.yaml`` holds another document is refused, so a second
+    document is never created for one Skill.
 
     Args:
         config: The root directory, source identifier, limits and lock timeout.
@@ -327,12 +359,12 @@ class FilesystemSkillSource(SkillSource):
 
     async def read(self, ref: SkillRef) -> str | None:
         """Return the document of ``ref.skill_id``, or None if there is none."""
-        path, text = await self._run(
+        located = await self._run(
             lambda: self._locked_current(ref.skill_id), f"cannot read Skill {ref.skill_id!r}"
         )
-        if text is not None:
-            self._paths[ref.skill_id] = path
-        return text
+        if located.text is not None:
+            self._paths[ref.skill_id] = located.path
+        return located.text
 
     async def save(self, request: SaveSkillDocumentRequest) -> None:
         """Atomically and durably write the document if the stored one is the expected one."""
@@ -361,11 +393,19 @@ class FilesystemSkillSource(SkillSource):
         except OSError as error:
             raise SkillSourceError(f"{message}: {type(error).__name__}") from error
 
-    def _load_sync(self) -> tuple[SkillSourceSnapshot, dict[str, Path], dict[str, _Entry]]:
-        if not self._root.exists():
-            return SkillSourceSnapshot(), {}, {}
-        if not self._root.is_dir():
+    def _root_exists(self) -> bool:
+        """Return whether the root exists; a root that is not a directory is invalid."""
+        try:
+            info = self._root.stat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
             raise SkillSourceError(f"Skill source {self.source_id!r} root is not a directory")
+        return True
+
+    def _load_sync(self) -> tuple[SkillSourceSnapshot, dict[str, Path], dict[str, _Entry]]:
+        if not self._root_exists():
+            return SkillSourceSnapshot(), {}, {}
         with self._lock:
             names = self._names()
             if len(names) > self._limits.max_documents:
@@ -399,10 +439,6 @@ class FilesystemSkillSource(SkillSource):
         with os.scandir(self._root) as listing:
             return sorted(entry.name for entry in listing if _is_document(entry.name))
 
-    def _count(self) -> int:
-        with os.scandir(self._root) as listing:
-            return sum(1 for entry in listing if _is_document(entry.name))
-
     def _read(self, path: Path) -> tuple[str, tuple[int, int, int]]:
         listed = os.lstat(path)
         if stat.S_ISLNK(listed.st_mode):
@@ -410,7 +446,7 @@ class FilesystemSkillSource(SkillSource):
         if not stat.S_ISREG(listed.st_mode):
             raise SkillSourceError("not a regular file")
         if listed.st_size > self._limits.max_document_bytes:
-            raise SkillSourceError(
+            raise SkillSourceLimitError(
                 f"exceeds the {self._limits.max_document_bytes}-byte document limit"
             )
         descriptor = os.open(path, os.O_RDONLY | _NOFOLLOW | _BINARY)
@@ -420,7 +456,7 @@ class FilesystemSkillSource(SkillSource):
                 raise SkillSourceError("file changed while it was being read")
             data = handle.read(self._limits.max_document_bytes + 1)
         if len(data) > self._limits.max_document_bytes:
-            raise SkillSourceError(
+            raise SkillSourceLimitError(
                 f"exceeds the {self._limits.max_document_bytes}-byte document limit"
             )
         return data.decode("utf-8"), (opened.st_ino, opened.st_mtime_ns, opened.st_size)
@@ -432,39 +468,86 @@ class FilesystemSkillSource(SkillSource):
         try:
             value = load_yaml_mapping(text).get("skill_id")
         except SkillValidationError:
-            return None
-        return value if isinstance(value, str) else None
+            value = None
+        skill_id = value if isinstance(value, str) else None
+        self._entries[name] = _Entry(signature, skill_id)
+        return skill_id
 
-    def _locked_current(self, skill_id: str) -> tuple[Path, str | None]:
-        if not self._root.is_dir():
-            return self._root / f"{skill_id}.yaml", None
+    def _cached_skill_id(self, path: Path) -> tuple[bool, str | None]:
+        """Return the Skill ID cached for an unchanged file, without reading it."""
+        cached = self._entries.get(path.name)
+        if cached is None:
+            return False, None
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return True, None
+        unchanged = (info.st_ino, info.st_mtime_ns, info.st_size) == cached.signature
+        return unchanged, cached.skill_id if unchanged else None
+
+    def _locked_current(self, skill_id: str) -> _Located:
+        if not self._root_exists():
+            return _Located(self._root / f"{skill_id}.yaml", None)
         with self._lock:
             return self._current(skill_id)
 
-    def _current(self, skill_id: str) -> tuple[Path, str | None]:
-        """Return the file of a Skill and its text; call with the lock held.
+    def _current(self, skill_id: str) -> _Located:
+        """Find the document of a Skill by its ``skill_id``; call with the lock held.
 
-        The file named by the last load wins; ``<skill_id>.yaml`` is the
-        fallback for Skills created since, possibly by another process.
+        Raises:
+            SkillConflictError: If several files define the Skill.
         """
         default = self._root / f"{skill_id}.yaml"
-        known = self._paths.get(skill_id, default)
-        for path in dict.fromkeys((known, default)):
+        occupied = False
+        for path in dict.fromkeys((self._paths.get(skill_id, default), default)):
             try:
-                return path, self._read(path)[0]
+                text, signature = self._read(path)
             except FileNotFoundError:
                 continue
-        return known, None
+            if self._skill_id(path.name, text, signature) == skill_id:
+                return _Located(path, text)
+            occupied = occupied or path == default
+        checked = {default.name, self._paths.get(skill_id, default).name}
+        names = self._names()
+        found: list[tuple[Path, str]] = []
+        for name in names:
+            if name in checked:
+                continue
+            path = self._root / name
+            unchanged, cached = self._cached_skill_id(path)
+            if unchanged and cached != skill_id:
+                continue
+            try:
+                text, signature = self._read(path)
+            except (OSError, SkillSourceError, UnicodeDecodeError):
+                # Unreadable documents are reported by `load`.
+                continue
+            if self._skill_id(name, text, signature) == skill_id:
+                found.append((path, text))
+        if len(found) > 1:
+            raise SkillConflictError(
+                f"Skill {skill_id!r} is defined by several documents"
+                f" ({', '.join(path.name for path, _ in found)}); keep one and remove the others"
+            )
+        if found:
+            return _Located(*found[0])
+        return _Located(default, None, occupied=occupied, stored_documents=len(names))
 
     def _save_sync(self, request: SaveSkillDocumentRequest) -> Path:
-        self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self._root_exists():
+            self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._lock:
-            path, current = self._current(request.skill_id)
+            path, current, occupied, stored = self._current(request.skill_id)
             if not request.plan(StoredSkillDocument(content=current)):
                 return path
             if current is None:
+                if occupied:
+                    raise SkillConflictError(
+                        f"cannot create Skill {request.skill_id!r}: {path.name} holds"
+                        " another document"
+                    )
                 self._limits.check_capacity(
-                    SourceCapacityCheck(skill_id=request.skill_id, stored_documents=self._count())
+                    SourceCapacityCheck(skill_id=request.skill_id, stored_documents=stored)
                 )
             _refuse_link(path)
             descriptor, name = tempfile.mkstemp(dir=self._root, prefix=".skill-", suffix=".tmp")
@@ -481,10 +564,10 @@ class FilesystemSkillSource(SkillSource):
         return path
 
     def _delete_sync(self, request: DeleteSkillDocumentRequest) -> None:
-        if not self._root.is_dir():
+        if not self._root_exists():
             return
         with self._lock:
-            path, current = self._current(request.skill_id)
+            path, current, _, _ = self._current(request.skill_id)
             if not request.plan(StoredSkillDocument(content=current)):
                 return
             _refuse_link(path)

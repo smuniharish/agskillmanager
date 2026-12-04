@@ -22,7 +22,10 @@
 collaborator (`sources`, `registry`, `discovery`, `validator`,
 `feedback_manager`, `mcp_runtime`, `refresh_engine`, `xai_runtime`,
 `observability_sink`). Omitted collaborators get defaults; `validator` defaults to
-no extra validation beyond the models. `manager.setup` and `manager.config` are
+no extra validation beyond the models. Every source needs a unique, valid
+`source_id`. `xai_runtime` must be strict (`FailureMode.STRICT` or `FAIL_CLOSED`)
+with at least one plugin; the default keeps evidence in memory only, which is not
+durable (see [agxai evidence](../integrations/observability.md#agxai-evidence-mandatory)). `manager.setup` and `manager.config` are
 read-only properties.
 
 ```python
@@ -67,11 +70,13 @@ with a persistent store when approvals must survive restarts. See
 
 Use `async with SkillManager(...)` or call `await manager.aclose()`. Closing stops
 the scheduler started by `schedule_refresh`, waits for in-flight operations, then
-closes only the defaults the manager created (discovery provider, feedback manager
-and registry). Injected sources, registries, discovery providers, downstream
-runtimes and sinks remain caller-owned. Cleanup failures are aggregated into one
-`ExceptionGroup`; calling `aclose()` again is a no-op. Every operation started
-after closing raises `SkillManagerClosedError`.
+closes only the defaults the manager created (discovery provider, feedback manager,
+registry and XAI runtime). Injected sources, registries, discovery providers,
+downstream runtimes and sinks remain caller-owned. Cleanup failures are sanitized
+and aggregated into one `ExceptionGroup`; calling `aclose()` again retries only
+the resources that failed, and is a no-op once all are closed. Every operation
+started after closing begins raises `SkillManagerClosedError`. See
+[closing](../guide/operations.md#closing).
 
 The package reads no environment variables. Examples use the variables listed in
 [.env.example](https://github.com/smuniharish/agskillmanager/blob/master/.env.example).

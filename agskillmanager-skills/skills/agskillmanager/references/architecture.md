@@ -14,7 +14,12 @@ re-raised afterwards.
 
 Injected resources remain caller-owned. `aclose()` stops the scheduler, waits for
 in-flight operations and closes only the defaults the manager created (discovery,
-feedback manager, registry). Later calls raise `SkillManagerClosedError`.
+feedback manager, registry, XAI runtime). Later calls raise `SkillManagerClosedError`.
+A failed or cancelled close can be retried; released resources are never closed twice.
+
+Custom sources and registries are untrusted: their snapshots and answers are
+revalidated, their locators and error text are withheld from `source_errors`, and
+every governed operation records mandatory AGXAI evidence before it changes state.
 
 Managers in several processes may share a catalog: sources write under a lock
 shared by every process and registries use compare-and-swap (use the PostgreSQL

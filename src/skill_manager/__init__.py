@@ -27,6 +27,7 @@ from skill_manager.errors import (
     SkillDependencyCycleError,
     SkillDependencyError,
     SkillDiscoveryError,
+    SkillEvidenceError,
     SkillGenerationError,
     SkillGovernanceError,
     SkillLifecycleError,
@@ -54,6 +55,8 @@ from skill_manager.models import (
     SkillReference,
 )
 from skill_manager.observability import (
+    InMemorySkillEvidence,
+    InMemorySkillEvidenceConfig,
     NoOpSkillObservabilitySink,
     SkillObservabilityEvent,
     SkillObservabilitySink,
@@ -110,6 +113,8 @@ __all__ = [
     "FilesystemSkillSource",
     "FilesystemSkillSourceConfig",
     "GenerateSkillRequest",
+    "InMemorySkillEvidence",
+    "InMemorySkillEvidenceConfig",
     "InMemorySkillRegistry",
     "IndexSkillsRequest",
     "LifecycleTransition",
@@ -136,6 +141,7 @@ __all__ = [
     "SkillDependencyError",
     "SkillDiscoveryError",
     "SkillDiscoveryFilters",
+    "SkillEvidenceError",
     "SkillFeedback",
     "SkillGenerationError",
     "SkillGenerationRequest",

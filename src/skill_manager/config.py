@@ -8,10 +8,11 @@ from typing import Self
 from agxai import XAIRuntime
 from feedback_manager import FeedbackManager
 from mcp_capability_router import Capability, CapabilityType, MCPRuntime
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 from refresh_engine import RefreshEngine
 
-from skill_manager._types import Key
+from skill_manager._types import Key, SourceId
+from skill_manager._xai import check_runtime
 from skill_manager.discovery import DiscoveryProvider
 from skill_manager.observability import SkillObservabilitySink
 from skill_manager.registry import SkillRegistry
@@ -91,12 +92,17 @@ class SkillManagerSetup(BaseModel):
             in-memory `FeedbackManager`.
         mcp_runtime: Resolves required MCP capabilities in `build_bundle`.
         refresh_engine: Refreshed before sources are reloaded in `refresh`.
-        xai_runtime: Receives evidence and decisions for generation,
-            approval, rejection and bundle composition.
+        xai_runtime: The AGXAI runtime that receives the mandatory evidence
+            and decision of every governed operation. It must use
+            ``FailureMode.FAIL_CLOSED`` or ``FailureMode.STRICT`` and have at
+            least one `XAIPlugin`, so evidence is never silently lost. When
+            omitted, the manager creates and closes a ``STRICT`` runtime whose
+            `InMemorySkillEvidence` plugin keeps evidence in memory only.
         observability_sink: Receives sanitized lifecycle events.
 
     Raises:
-        pydantic.ValidationError: If two sources share a ``source_id``.
+        pydantic.ValidationError: If a ``source_id`` is invalid or repeated,
+            or ``xai_runtime`` could lose evidence.
     """
 
     model_config = ConfigDict(
@@ -115,10 +121,20 @@ class SkillManagerSetup(BaseModel):
     observability_sink: SkillObservabilitySink | None = None
 
     @model_validator(mode="after")
-    def _unique_sources(self) -> Self:
-        if len({source.source_id for source in self.sources}) != len(self.sources):
+    def _check_collaborators(self) -> Self:
+        ids = [source.source_id for source in self.sources]
+        try:
+            _SOURCE_IDS.validate_python(ids)
+        except ValidationError:
+            raise ValueError("every Skill source must have a valid source_id") from None
+        if len(set(ids)) != len(ids):
             raise ValueError("Skill source IDs must be unique")
+        if self.xai_runtime is not None:
+            check_runtime(self.xai_runtime)
         return self
+
+
+_SOURCE_IDS = TypeAdapter(list[SourceId])
 
 
 __all__ = ["SkillManagerConfig", "SkillManagerSetup"]

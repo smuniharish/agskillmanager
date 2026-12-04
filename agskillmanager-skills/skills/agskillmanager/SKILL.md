@@ -30,7 +30,9 @@ Skill Manager owns validated instruction data and lifecycle, not agent execution
    feedback store when approvals must survive restarts.
 3. Construct `SkillManager(SkillManagerSetup(config=..., sources=(...), ...))`
    with fully built collaborators. Preserve their downstream configuration; do
-   not rebuild stores, clients or policies inside a wrapper.
+   not rebuild stores, clients or policies inside a wrapper. AGXAI evidence is
+   mandatory: pass a strict or fail-closed `xai_runtime` with a durable plugin,
+   or accept the default in-memory evidence.
 4. Every operation takes exactly one request object: `list_skills(SkillQuery(...))`,
    `remove_skill(RemoveSkillRequest(skill_id=...))`, `refresh(RefreshRequest())`.
    Register human Skills with

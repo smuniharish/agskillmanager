@@ -39,7 +39,8 @@ read-only mapping and `observability_errors` is a `tuple[str, ...]` of
 | `DiscoveryProvider` | `index(IndexSkillsRequest(skills=...))`, `discover(DiscoverSkillsRequest)` |
 | `FilesystemSkillSource` | `FilesystemSkillSource(FilesystemSkillSourceConfig(root=..., source_id=..., max_document_bytes=..., max_documents=...))` |
 
-New exports: `SkillManagerClosedError`, `SkillRollbackError`, `SkillSourceLimitError`,
+New exports: `SkillEvidenceError`, `InMemorySkillEvidence`,
+`InMemorySkillEvidenceConfig`, `SkillManagerClosedError`, `SkillRollbackError`, `SkillSourceLimitError`,
 `SaveSkillDocumentRequest`, `DeleteSkillDocumentRequest`, `StoredSkillDocument`,
 `SourceLimits`, `SourceCapacityCheck`,
 `IndexSkillsRequest`, `LifecycleTransition`, `RemoveSkillRequest`, `SkillRef` and
@@ -48,6 +49,20 @@ New exports: `SkillManagerClosedError`, `SkillRollbackError`, `SkillSourceLimitE
 
 ## Behavior changes
 
+- AGXAI evidence is mandatory. `xai_runtime` must use `FailureMode.STRICT` or
+  `FAIL_CLOSED` and have at least one plugin; otherwise `SkillManagerSetup`
+  raises `ValueError`. Without `xai_runtime`, evidence is kept in memory by
+  `InMemorySkillEvidence` (not durable). An operation whose evidence cannot be
+  recorded raises `SkillEvidenceError`. See
+  [agxai evidence](../integrations/observability.md#agxai-evidence-mandatory).
+- `source_errors` of custom sources hide the locator (`document-<hash>`) and the
+  reason; snapshots of custom sources and answers of custom registries are
+  revalidated, and wrong data raises `SkillSourceError`.
+- Filesystem sources find documents by Skill ID; two files with one Skill ID
+  block writes to it with `SkillConflictError`, and a root that is a file is an
+  error.
+- PostgreSQL `ensure_schema()` refuses to migrate 2.x registry tables with
+  equivalent active versions (`1.0` and `1.0.0`); resolve them and call it again.
 - Pending Skills are persisted to their source, so the review queue survives restarts.
 - Approvals are bound to `skill_id`, `revision` and `content_digest`; evidence for
   changed content is rejected and the agent Skill is demoted to `PENDING_APPROVAL`
@@ -66,7 +81,8 @@ New exports: `SkillManagerClosedError`, `SkillRollbackError`, `SkillSourceLimitE
 - Messages of errors raised by custom components are withheld from callers; read
   `__cause__` for diagnostics.
 - After `aclose()` every operation raises `SkillManagerClosedError`; `aclose()` is
-  idempotent and aggregates cleanup failures in an `ExceptionGroup`. The manager
+  idempotent, aggregates sanitized cleanup failures in an `ExceptionGroup` and
+  retries only the resources that failed when called again. The manager
   now also closes its default discovery provider and registry.
 - Discovery provider output is re-validated (only `ACTIVE` catalog Skills,
   deduplicated, capped to `top_k`).

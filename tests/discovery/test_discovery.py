@@ -402,16 +402,75 @@ async def test_a_cancelled_discovery_does_not_block_aclose(monkeypatch: pytest.M
     assert provider.engine.state.value == "closed"
 
 
-async def test_an_engine_close_failure_is_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_an_engine_close_failure_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     provider = RetrievalLoomDiscoveryProvider()
+    real_close = provider.engine.close
+    attempts = 0
 
-    async def fail() -> None:
-        raise RuntimeError("postgresql://admin:hunter2@vectors")
+    async def flaky() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("postgresql://admin:hunter2@vectors")
+        await real_close()
 
-    monkeypatch.setattr(provider.engine, "close", fail)
+    monkeypatch.setattr(provider.engine, "close", flaky)
     with pytest.raises(SkillDiscoveryError, match="failed to close: RuntimeError") as caught:
         await provider.aclose()
     assert "hunter2" not in str(caught.value)
-    await provider.aclose()
+    # The provider stays closed to new work while its engine is still open.
     with pytest.raises(SkillDiscoveryError, match="closed"):
         await provider.discover(ask("ticket"))
+    await provider.aclose()
+    await provider.aclose()
+    assert attempts == 2
+
+
+async def test_concurrent_aclose_calls_share_one_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = RetrievalLoomDiscoveryProvider()
+    real_close = provider.engine.close
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow() -> None:
+        nonlocal calls
+        calls += 1
+        await release.wait()
+        await real_close()
+
+    monkeypatch.setattr(provider.engine, "close", slow)
+    closers = [asyncio.create_task(provider.aclose()) for _ in range(3)]
+    await asyncio.sleep(0)
+    assert not any(closer.done() for closer in closers)
+    release.set()
+    await asyncio.gather(*closers)
+    assert calls == 1
+
+
+async def test_a_cancelled_aclose_still_finishes_closing_the_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = RetrievalLoomDiscoveryProvider()
+    real_close = provider.engine.close
+    entered, release = asyncio.Event(), asyncio.Event()
+    closed = False
+
+    async def slow() -> None:
+        nonlocal closed
+        entered.set()
+        await release.wait()
+        await real_close()
+        closed = True
+
+    monkeypatch.setattr(provider.engine, "close", slow)
+    closer = asyncio.create_task(provider.aclose())
+    await entered.wait()
+    closer.cancel()
+    await asyncio.sleep(0)
+    # The cancelled caller waits for the cleanup it started instead of abandoning it.
+    assert not closer.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closer
+    assert closed
+    await provider.aclose()
