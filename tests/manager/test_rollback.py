@@ -10,7 +10,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
-from feedback_manager import FeedbackManager, FeedbackStatus, FeedbackStoreError
+from feedback_manager import ExecutionContext, FeedbackManager, FeedbackStatus, FeedbackStoreError
 
 from skill_manager import (
     ApproveSkillRequest,
@@ -259,15 +259,18 @@ async def test_a_failed_approval_is_resumed_by_a_retry(
     assert await harness.events() == [FeedbackStatus.RESOLVED]
 
 
-@pytest.mark.parametrize("stage", ["mark_handled", "saved", "reject"])
-async def test_a_failed_rejection_is_resumed_by_a_retry(harness: Harness, stage: str) -> None:
+@pytest.mark.parametrize("stage", ["submit", "acknowledge", "mark_handled", "saved", "reject"])
+@pytest.mark.parametrize("key", [None, "reject-1"], ids=["no-key", "key"])
+async def test_a_failed_rejection_is_resumed_by_a_retry(
+    harness: Harness, stage: str, key: str | None
+) -> None:
     pending = await harness.register(make_skill(state=PENDING))
     script = harness.source.script if stage == "saved" else harness.feedback.script
     script.fail(stage, boom())
     with pytest.raises(SkillRejectionError):
-        await harness.reject(pending)
+        await harness.reject(pending, key)
     await harness.assert_state(pending, pending.skill_id)
-    rejected = await harness.reject(pending)
+    rejected = await harness.reject(pending, key)
     assert rejected.lifecycle.state is SkillLifecycleState.REJECTED
     assert await harness.events() == [FeedbackStatus.REJECTED]
 
@@ -287,6 +290,69 @@ async def test_a_closed_event_is_reused_when_the_close_outcome_was_lost(
     assert await harness.approve(pending, "approve-1") == approved
     with pytest.raises(SkillManagerError, match="only a PENDING_APPROVAL Skill"):
         await harness.approve(pending)
+
+
+@pytest.mark.parametrize("key", [None, "decide-1"], ids=["no-key", "key"])
+@pytest.mark.parametrize(
+    ("decision", "close", "status", "state"),
+    [
+        ("approve", "resolve", FeedbackStatus.RESOLVED, ACTIVE),
+        ("reject", "reject", FeedbackStatus.REJECTED, SkillLifecycleState.REJECTED),
+    ],
+    ids=["approval", "rejection"],
+)
+async def test_a_lost_decision_response_is_recovered_without_new_evidence(
+    harness: Harness,
+    decision: str,
+    close: str,
+    status: FeedbackStatus,
+    state: SkillLifecycleState,
+    key: str | None,
+) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    decide = getattr(harness, decision)
+    # The feedback store closes the event, then the response is lost.
+    harness.feedback.script.fail(f"{close}:after", FeedbackStoreError(SECRET))
+    with pytest.raises(SkillManagerError) as caught:
+        await decide(pending, key)
+    assert SECRET not in str(caught.value)
+    await harness.assert_state(pending, pending.skill_id)
+    assert await harness.events() == [status]
+    decided = await decide(pending, key)
+    assert decided.lifecycle.state is state
+    await harness.assert_state(decided, pending.skill_id)
+    assert await harness.events() == [status]
+    # A keyed retry may resubmit; the store answers with the same event.
+    assert harness.feedback.script.calls.count(close) == 1
+
+
+async def test_a_closed_event_of_an_earlier_revision_is_never_reused(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+    harness.feedback.script.fail("resolve:after", FeedbackStoreError(SECRET))
+    with pytest.raises(SkillApprovalError):
+        await harness.approve(pending)
+    revised = await harness.register(pending.replace(revision=2, instructions=("Revised.",)))
+    approved = await harness.approve(revised)
+    assert (approved.lifecycle.state, approved.revision) == (ACTIVE, 2)
+    assert harness.feedback.script.calls.count("submit") == 2
+    assert await harness.events() == [FeedbackStatus.RESOLVED, FeedbackStatus.RESOLVED]
+
+
+async def test_a_closed_event_of_another_tenant_is_never_reused(harness: Harness) -> None:
+    pending = await harness.register(make_skill(state=PENDING))
+
+    def approve(tenant: str) -> Coroutine[Any, Any, Skill]:
+        return harness.manager.approve_skill(
+            ApproveSkillRequest(
+                skill_id=pending.skill_id, execution_context=ExecutionContext(tenant_id=tenant)
+            )
+        )
+
+    harness.feedback.script.fail("resolve:after", FeedbackStoreError(SECRET))
+    with pytest.raises(SkillApprovalError):
+        await approve("acme")
+    assert (await approve("globex")).lifecycle.state is ACTIVE
+    assert harness.feedback.script.calls.count("submit") == 2
 
 
 async def test_a_failed_decision_rollback_is_a_rollback_error(harness: Harness) -> None:
@@ -617,17 +683,16 @@ async def test_aclose_waits_for_running_operations_and_is_idempotent(harness: Ha
 
 async def test_aclose_releases_every_owned_resource(monkeypatch: pytest.MonkeyPatch) -> None:
     closed: list[str] = []
+    broken = {"InMemorySkillRegistry", "RetrievalLoomDiscoveryProvider"}
 
-    async def fail(self: object) -> None:
+    async def close(self: object) -> None:
         closed.append(type(self).__name__)
-        raise RuntimeError(type(self).__name__)
+        if type(self).__name__ in broken:
+            raise RuntimeError(type(self).__name__)
 
-    async def record(self: object) -> None:
-        closed.append(type(self).__name__)
-
-    monkeypatch.setattr(RetrievalLoomDiscoveryProvider, "aclose", fail)
-    monkeypatch.setattr(FeedbackManager, "aclose", record)
-    monkeypatch.setattr(InMemorySkillRegistry, "aclose", fail)
+    monkeypatch.setattr(RetrievalLoomDiscoveryProvider, "aclose", close)
+    monkeypatch.setattr(FeedbackManager, "aclose", close)
+    monkeypatch.setattr(InMemorySkillRegistry, "aclose", close)
     manager = SkillManager()
     with pytest.raises(ExceptionGroup) as caught:
         await manager.aclose()
@@ -636,9 +701,13 @@ async def test_aclose_releases_every_owned_resource(monkeypatch: pytest.MonkeyPa
         "InMemorySkillRegistry",
         "RetrievalLoomDiscoveryProvider",
     ]
-    assert sorted(str(error) for error in caught.value.exceptions) == [
-        "InMemorySkillRegistry",
-        "RetrievalLoomDiscoveryProvider",
-    ]
+    assert sorted(str(error.__cause__) for error in caught.value.exceptions) == sorted(broken)
+    assert not any("Registry" in str(error) for error in caught.value.exceptions)
+    with pytest.raises(SkillManagerClosedError):
+        await manager.list_skills(SkillQuery())
+    # Only the resources that failed are retried; the released ones are not closed twice.
+    broken.clear()
     await manager.aclose()
-    assert len(closed) == 3
+    assert sorted(closed[3:]) == ["InMemorySkillRegistry", "RetrievalLoomDiscoveryProvider"]
+    await manager.aclose()
+    assert len(closed) == 5

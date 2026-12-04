@@ -58,10 +58,32 @@ effect; read the catalog to find out.
 
 ## Closing
 
-`aclose()` marks the manager as closing, stops the scheduler, waits for in-flight
-operations and closes the defaults it created. Cleanup failures are raised together
-as an `ExceptionGroup`; a second `aclose()` is a no-op. Operations started after
-closing raise `SkillManagerClosedError`.
+The manager and `RetrievalLoomDiscoveryProvider` share one lifecycle:
+
+```mermaid
+stateDiagram-v2
+    [*] --> OPEN
+    OPEN --> CLOSING: aclose()
+    CLOSING --> CLOSED: every owned resource released
+    CLOSING --> FAILED: a release failed, or aclose() was cancelled before releasing
+    FAILED --> CLOSING: aclose() again
+    CLOSED --> CLOSED: aclose() is a no-op
+```
+
+- Once closing begins, new operations raise `SkillManagerClosedError`
+  (`SkillDiscoveryError` for the provider); this never reverts, even after a
+  failed close.
+- `aclose()` waits for in-flight operations, then releases owned resources.
+  Concurrent `aclose()` calls share one shutdown and see the same outcome.
+- If the caller is cancelled while still waiting for operations, nothing has been
+  released: the lifecycle becomes `FAILED` and a later `aclose()` finishes it. Once
+  releasing has started, it runs to completion and the cancellation is re-raised
+  afterwards, so owned resources are never left half-closed.
+- Release failures are sanitized and raised together as an `ExceptionGroup`. A
+  later `aclose()` retries only the resources that failed; released ones are
+  never closed twice. Injected resources are never closed.
+- `aclose()` stops the refresh scheduler first; a scheduled refresh that fires
+  while closing is refused.
 
 ## Multiple processes
 
@@ -84,6 +106,14 @@ whose message names only the original type. The original is chained as
 `__cause__` for secure, internal diagnostics; never log it where untrusted users
 can read it. `source_errors`, `observability_errors` and events hold type names
 only.
+
+`source_errors` is keyed `"source_id:locator"`. Locators and reasons of the
+package's own sources are kept. For custom sources, which may put DSNs or
+credential-bearing URLs in their locators and error text, the locator is replaced
+by `document-<12 hex chars of its SHA-256>` and the reason by
+`"the reason reported by a custom source is withheld"`; the manager's own reasons
+(malformed document, duplicate Skill ID, invalid snapshot) are kept. A source that
+fails entirely is reported under its `source_id` with the error type only.
 
 Logs use Python logging and carry IDs and error types, never error messages. Lifecycle events exclude raw instruction and query
 contents. Sink or XAI failures are logged and retained in bounded

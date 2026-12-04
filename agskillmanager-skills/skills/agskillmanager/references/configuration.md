@@ -18,9 +18,18 @@ approvals cannot be verified after a restart and agent ACTIVE Skills are reloade
 as PENDING_APPROVAL. Configure a persistent feedback store for restart-safe approvals.
 REJECTED documents are kept on load so rejection history is never lost.
 
+AGXAI evidence is mandatory for every governed operation. `xai_runtime` must use
+`FailureMode.STRICT` or `FAIL_CLOSED` with at least one `XAIPlugin`; otherwise
+`SkillManagerSetup` raises `ValueError`. The default runtime keeps evidence in a
+bounded `InMemorySkillEvidence` plugin, which is not durable; inject a runtime
+whose plugin persists evidence for audits. Unrecordable evidence refuses the
+operation with `SkillEvidenceError`.
+
 `FilesystemSkillSourceConfig(root=..., source_id=..., max_document_bytes=...,
 max_documents=...)` rejects symlinks and non-regular files, reports oversized or
 duplicate documents per locator, and fails the whole load beyond `max_documents`.
+It finds documents by Skill ID (custom filenames are kept), refuses to write a Skill
+defined by several files, and treats a root that is a file as an error.
 
 Every operation input is a single frozen request model (`LoadSkillRequest`,
 `DiscoverSkillsRequest`, `RegisterSkillRequest`, `GenerateSkillRequest`,

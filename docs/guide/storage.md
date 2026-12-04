@@ -70,7 +70,15 @@ registry.
 - Fails the whole load when the directory holds more than `max_documents` documents.
 - Writes to a temporary file in the same directory, flushes it to disk, renames it
   atomically over the target and syncs the directory, so a document is never torn.
-  Loaded filenames are preserved; new Skills are written to `<skill_id>.yaml`.
+- Finds a Skill's document by its `skill_id`, not its filename, also in a fresh
+  source that has not loaded yet: it checks the remembered file and
+  `<skill_id>.yaml`, then scans the directory. Custom filenames are preserved on
+  update and delete; new Skills are written to `<skill_id>.yaml`. If several files
+  declare the `skill_id`, or `<skill_id>.yaml` holds another Skill, reads and
+  writes raise `SkillConflictError` and nothing is written, so a second document
+  for an existing Skill is never created.
+- A missing root is an empty source (created on the first write); a root that
+  exists but is not a directory is a configuration error (`SkillSourceError`).
 - Holds an exclusive lock on `<root>/.agskillmanager.lock` (`filelock`) for every
   load, read and write; `lock_timeout` (default 30 s) bounds the wait.
 
@@ -141,7 +149,24 @@ Install `agskillmanager[postgres]`. Pass an open psycopg `AsyncConnectionPool` t
 `PostgresSkillRegistry(PostgresSkillRegistryConfig(pool=pool, table=...))` and/or
 `PostgresSkillSource(PostgresSkillSourceConfig(pool=pool, source_id=..., table=..., max_document_bytes=..., max_documents=...))`;
 call `ensure_schema()` once.
-Tables use validated identifiers and bound parameters. Transactions and a partial
+Tables use validated identifiers and bound parameters.
+
+The source checks `octet_length(document)` in SQL before selecting a document, on
+load, `read` and the reads inside `save`/`delete`, so an oversized row is never
+transferred. On load it is reported in `source_errors`; `read`, `save` and
+`delete` raise `SkillSourceLimitError` without changing anything. Repair or
+remove such a row in the database, or raise `max_document_bytes`.
+
+### Schema migration
+
+`ensure_schema()` is idempotent and runs in one transaction. Registry tables
+created by 2.x keyed versions by their exact text; they are migrated to canonical
+PEP 440 keys (`1.0` and `1.0.0` are the same version). Before the unique index is
+created, the migration looks for active revisions that would collide. If any
+exist, it raises `SkillConflictError` naming each `skill_id (version)` group (no
+document contents) and rolls back, leaving the table unchanged. Nothing is
+deleted or merged automatically: keep one revision per group active (for example
+reject or remove the others), then call `ensure_schema()` again. Transactions and a partial
 unique index enforce one active revision per name/version across processes.
 Index names are deterministic and bounded independently of the table name,
 including PostgreSQL's full 63-character table-name limit.

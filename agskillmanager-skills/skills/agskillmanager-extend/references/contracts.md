@@ -40,7 +40,10 @@ return at most `request.top_k` Skills for which `request.matches(skill)` holds,
 never invented or duplicated Skills, and release owned resources in `aclose`. The
 manager revalidates every result. RetrievalLoom embedding models must return
 vectors of their declared `dimensions`; rerankers score only the items they
-receive. Sinks receive sanitized events.
+receive. Sinks receive sanitized events. Source snapshots and registry answers are
+revalidated by the manager (also `model_construct`-built ones); a registry must
+answer exactly the requested Skill, ID-ordered and without duplicates. Never put
+secrets in locators or error text: they are withheld from `source_errors` anyway.
 
 Use explicit ownership and backend-specific chained exceptions. Database adapters
 must preserve atomicity and concurrent-write guarantees, not merely pass sequential tests.

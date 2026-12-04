@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from _shared import sample_skill, show
-from agxai import XAIConfig, XAIRuntime
+from agxai import FailureMode, XAIConfig, XAIRuntime
 from feedback_manager import ExecutionContext, FeedbackManager
 from langchain_core.embeddings import DeterministicFakeEmbedding
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -58,6 +58,8 @@ from skill_manager import (
     FilesystemSkillSource,
     FilesystemSkillSourceConfig,
     GenerateSkillRequest,
+    InMemorySkillEvidence,
+    InMemorySkillEvidenceConfig,
     InMemorySkillRegistry,
     RetrievalLoomDiscoveryConfig,
     RetrievalLoomDiscoveryProvider,
@@ -186,8 +188,12 @@ async def main() -> None:
             ),
         )
     )
+    evidence = InMemorySkillEvidence(InMemorySkillEvidenceConfig(max_artifacts=1_000))
     xai = XAIRuntime(
-        XAIConfig(redact_emails=True), application_id="skill-customization", tenant_id="example"
+        XAIConfig(failure_mode=FailureMode.STRICT, redact_emails=True),
+        application_id="skill-customization",
+        tenant_id="example",
+        plugins=(evidence,),
     )
     discovery = discovery_provider()
     config = SkillManagerConfig(
@@ -269,6 +275,7 @@ async def main() -> None:
                         "bundle_metadata": bundle.metadata,
                         "active_agent_skills": len(agent_skills),
                         "events": events.names,
+                        "evidence_artifacts": len(evidence.artifacts),
                     },
                 )
     finally:

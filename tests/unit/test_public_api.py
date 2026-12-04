@@ -13,7 +13,8 @@ from skill_manager.integrations import langchain
 from skill_manager.models import FrozenModel
 
 MODULES = (skill_manager, otel, postgres, testing, langchain)
-EXEMPT = {"aclose", "replace", "embed_documents", "embed_query"}
+# Hooks whose signatures are fixed by the upstream ABC they implement.
+EXEMPT = {"aclose", "replace", "embed_documents", "embed_query", "record"}
 NAMESPACE: dict[str, Any] = {
     **vars(collections.abc),
     **vars(skill_manager),
@@ -78,6 +79,7 @@ def test_constructors_take_one_config_object() -> None:
         langchain.LangChainEmbeddingModel,
         langchain.XStructuredSkillGenerator,
         skill_manager.SkillManager,
+        skill_manager.InMemorySkillEvidence,
     ):
         parameters = list(inspect.signature(cls.__init__).parameters.values())[1:]
         assert len(parameters) == 1, cls

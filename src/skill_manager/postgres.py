@@ -20,7 +20,12 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from skill_manager._optional import optional_import
 from skill_manager._types import SourceId, version_key
-from skill_manager.errors import SkillConflictError, SkillNotFoundError, SkillSourceError
+from skill_manager.errors import (
+    SkillConflictError,
+    SkillNotFoundError,
+    SkillSourceError,
+    SkillSourceLimitError,
+)
 from skill_manager.models import Skill, SkillLifecycleState
 from skill_manager.registry import SkillRegistry, _check_write, _latest
 from skill_manager.sources import (
@@ -48,6 +53,8 @@ _sql = optional_import("psycopg.sql", "postgres")
 _Jsonb = optional_import("psycopg.types.json", "postgres").Jsonb
 _TABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 _ACTIVE = SkillLifecycleState.ACTIVE.value
+# Colliding groups named in a failed migration's error.
+_COLLISIONS_SHOWN = 10
 
 
 def _check_table(name: str) -> str:
@@ -145,7 +152,11 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
     document count is checked before an insert, and the change commits
     all-or-nothing. Writers in any process therefore never overwrite a
     document they did not read, and never exceed ``max_documents``. Size
-    limits are checked before the transaction starts.
+    limits are checked before the transaction starts, and no query transfers
+    a stored document larger than ``max_document_bytes``: such a record is
+    reported by `load` and `read`, and `save` and `delete` refuse it with
+    `SkillSourceLimitError` without changing it, so an operator must repair
+    or remove it in the database.
 
     Args:
         config: The pool, source identifier, table and limits.
@@ -215,7 +226,7 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
         if not rows:
             return None
         if rows[0][0] is None:
-            raise SkillSourceError(
+            raise SkillSourceLimitError(
                 f"Skill {ref.skill_id!r} exceeds the"
                 f" {self._limits.max_document_bytes}-byte document limit"
             )
@@ -273,12 +284,24 @@ class PostgresSkillSource(_PoolOwner, SkillSource):
             yield connection
 
     async def _current(self, connection: AsyncConnection[Any], skill_id: str) -> str | None:
+        """Return the stored document, never transferring one above the size limit."""
         cursor = await connection.execute(
-            self._sql("SELECT document FROM {table} WHERE source_id = %s AND skill_id = %s"),
-            (self._source_id, skill_id),
+            self._sql(
+                "SELECT CASE WHEN octet_length(document) <= %s THEN document END"
+                " FROM {table} WHERE source_id = %s AND skill_id = %s"
+            ),
+            (self._limits.max_document_bytes, self._source_id, skill_id),
         )
         row = await cursor.fetchone()
-        return None if row is None else row[0]
+        if row is None:
+            return None
+        if row[0] is None:
+            raise SkillSourceLimitError(
+                f"the stored document of Skill {skill_id!r} exceeds the"
+                f" {self._limits.max_document_bytes}-byte document limit;"
+                " repair or remove it in the database"
+            )
+        return row[0]
 
     async def _execute(
         self, query: str, params: tuple[Any, ...], message: str, *, fetch: bool = False
@@ -318,7 +341,14 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
 
         A 2.x table gains the ``version_key`` column, filled from each row's
         version, and its exact-version active index is replaced by one on the
-        canonical version.
+        canonical version. The upgrade runs in one transaction under an
+        advisory lock, so a failure leaves the table as it was.
+
+        Raises:
+            SkillConflictError: If ``ACTIVE`` rows share a name and a canonical
+                version, such as ``1.0`` and ``1.0.0``. Nothing is changed and
+                no row is deleted: keep one of them ``ACTIVE`` (remove or
+                reject the others), then call `ensure_schema` again.
         """
         async with self._connection() as connection, connection.transaction():
             await _schema_lock(connection, self._table_name)
@@ -349,6 +379,7 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
                         self._sql("UPDATE {table} SET version_key = %s WHERE skill_id = %s"),
                         backfill,
                     )
+            await self._refuse_collisions(connection)
             for statement in (
                 "ALTER TABLE {table} ALTER COLUMN version_key SET NOT NULL",
                 "CREATE UNIQUE INDEX IF NOT EXISTS {active} ON {table} (name, version_key)"
@@ -356,6 +387,30 @@ class PostgresSkillRegistry(_PoolOwner, SkillRegistry):
                 "DROP INDEX IF EXISTS {legacy}",
             ):
                 await connection.execute(self._sql(statement))
+
+    async def _refuse_collisions(self, connection: AsyncConnection[Any]) -> None:
+        """Raise before the canonical-version index is built over ambiguous active rows."""
+        cursor = await connection.execute(
+            self._sql(
+                "SELECT name, version_key,"
+                " array_agg(skill_id || ' (' || version || ')' ORDER BY skill_id),"
+                " count(*) OVER ()"
+                " FROM {table} WHERE state = 'ACTIVE' GROUP BY name, version_key"
+                " HAVING count(*) > 1 ORDER BY name, version_key LIMIT %s"
+            ),
+            (_COLLISIONS_SHOWN,),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            return
+        groups = "; ".join(
+            f"{name!r} {key!r}: {', '.join(skills)}" for name, key, skills, _ in rows
+        )
+        raise SkillConflictError(
+            f"cannot upgrade {self._table_name!r}: {rows[0][3]} groups of ACTIVE Skills share"
+            f" a name and canonical version ({groups}); keep one ACTIVE revision per group,"
+            " remove or reject the others, and call ensure_schema again"
+        )
 
     async def put(self, skill: Skill) -> None:
         """Insert, upgrade or idempotently rewrite one Skill."""

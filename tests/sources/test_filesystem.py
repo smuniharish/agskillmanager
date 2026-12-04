@@ -403,3 +403,101 @@ def test_directories_are_not_synced_on_windows(
     monkeypatch.setattr(os, "name", "nt")
     monkeypatch.setattr(os, "open", lambda path, flags: pytest.fail("opened a directory"))
     sources_module._sync_directory(tmp_path)
+
+
+async def test_a_fresh_source_finds_a_custom_filename_without_load(tmp_path: Path) -> None:
+    skill = make_skill()
+    custom = tmp_path / "custom.yaml"
+    custom.write_text(dump_skill_yaml(skill), encoding="utf-8", newline="")
+    ref = SkillRef(skill_id=skill.skill_id)
+    assert await filesystem(tmp_path).read(ref) == dump_skill_yaml(skill)
+    # Creating it again is a no-op or a conflict; never a second document.
+    await filesystem(tmp_path).save(save(skill))
+    with pytest.raises(SkillConflictError):
+        await filesystem(tmp_path).save(save(skill.replace(instructions=("Other.",))))
+    assert sorted(item.name for item in tmp_path.iterdir()) == [LOCK_FILE, "custom.yaml"]
+    changed = skill.replace(revision=2, instructions=("Changed.",))
+    await filesystem(tmp_path).save(save(changed, skill))
+    assert sorted(item.name for item in tmp_path.iterdir()) == [LOCK_FILE, "custom.yaml"]
+    assert custom.read_text(encoding="utf-8") == dump_skill_yaml(changed)
+    await filesystem(tmp_path).delete(delete(changed))
+    assert [item.name for item in tmp_path.iterdir()] == [LOCK_FILE]
+
+
+async def test_a_skill_defined_by_several_documents_is_refused(tmp_path: Path) -> None:
+    skill = make_skill()
+    for name in ("one.yaml", "two.yaml"):
+        (tmp_path / name).write_text(dump_skill_yaml(skill), encoding="utf-8", newline="")
+    (tmp_path / "broken.yaml").write_bytes(b"\xff\xfe")
+    source = filesystem(tmp_path)
+    with pytest.raises(SkillConflictError, match=r"one\.yaml, two\.yaml"):
+        await source.read(SkillRef(skill_id=skill.skill_id))
+    changed = skill.replace(revision=2, instructions=("Changed.",))
+    with pytest.raises(SkillConflictError, match="several documents"):
+        await source.save(save(changed, skill))
+    with pytest.raises(SkillConflictError, match="several documents"):
+        await source.delete(delete(skill))
+    assert (tmp_path / "one.yaml").read_text(encoding="utf-8") == dump_skill_yaml(skill)
+
+
+async def test_a_default_filename_holding_another_document_is_not_overwritten(
+    tmp_path: Path,
+) -> None:
+    skill, other = make_skill(), make_skill("other")
+    taken = tmp_path / f"{skill.skill_id}.yaml"
+    taken.write_text(dump_skill_yaml(other), encoding="utf-8", newline="")
+    source = filesystem(tmp_path)
+    assert await source.read(SkillRef(skill_id=skill.skill_id)) is None
+    with pytest.raises(SkillConflictError, match="holds another document"):
+        await source.save(save(skill))
+    assert taken.read_text(encoding="utf-8") == dump_skill_yaml(other)
+
+
+async def test_a_root_that_is_a_file_is_an_invalid_source(tmp_path: Path) -> None:
+    root = tmp_path / "file"
+    root.write_text("x", encoding="utf-8", newline="")
+    source, skill = filesystem(root), make_skill()
+    for operation in (
+        source.read(SkillRef(skill_id=skill.skill_id)),
+        source.save(save(skill)),
+        source.delete(delete(skill)),
+    ):
+        with pytest.raises(SkillSourceError, match="not a directory"):
+            await operation
+    assert root.read_text(encoding="utf-8") == "x"
+
+
+async def test_documents_removed_during_a_lookup_are_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill, other = make_skill(), make_skill("other")
+    gone = tmp_path / "gone.yaml"
+    gone.write_text(dump_skill_yaml(other), encoding="utf-8", newline="")
+    source = filesystem(tmp_path)
+    await source.load()
+    real_lstat = os.lstat
+
+    def lstat(path: Any) -> os.stat_result:
+        if Path(path) == gone:
+            raise FileNotFoundError(path)
+        return real_lstat(path)
+
+    monkeypatch.setattr(sources_module.os, "lstat", lstat)
+    assert await source.read(SkillRef(skill_id=skill.skill_id)) is None
+
+
+@pytest.mark.usefixtures("plain_main")
+async def test_processes_updating_a_custom_filename_have_one_winner(tmp_path: Path) -> None:
+    base = make_skill()
+    (tmp_path / "custom.yaml").write_text(dump_skill_yaml(base), encoding="utf-8", newline="")
+    expected = dump_skill_yaml(base)
+    updates = [base.replace(revision=2, instructions=(f"Process {i}.",)) for i in range(3)]
+    outcomes = await asyncio.to_thread(
+        _in_processes,
+        *((str(tmp_path), dump_skill_yaml(u), expected, base.skill_id, 10) for u in updates),
+    )
+    assert sorted(outcomes) == ["SkillConflictError"] * 2 + ["saved"]
+    assert sorted(item.name for item in tmp_path.iterdir()) == [LOCK_FILE, "custom.yaml"]
+    assert (tmp_path / "custom.yaml").read_text(encoding="utf-8") == dump_skill_yaml(
+        updates[outcomes.index("saved")]
+    )

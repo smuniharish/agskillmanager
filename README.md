@@ -108,7 +108,11 @@ persistent feedback store for restart-safe approvals. Upgrading from 2.x? Read
   Cancelled mutations finish before `CancelledError` is re-raised, and a closed
   manager raises `SkillManagerClosedError`.
 - Source limits enforced before every write; generated Skills revalidated deeply;
-  imported rejection evidence verified; injected components' error messages withheld.
+  imported rejection evidence verified; injected components' error messages, custom
+  source locators and their errors withheld; custom backends' output revalidated.
+- Mandatory, strict AGXAI evidence for every governed operation: an operation whose
+  evidence cannot be recorded is refused. Inject a durable `xai_runtime` for audits;
+  the default keeps evidence in memory.
 - Bounded dependency resolution (`dependency_max_steps`) and capability resolution
   concurrency (`capability_concurrency`).
 
@@ -128,7 +132,7 @@ The multi-stage image runs as a non-root user and verifies the installation by d
 | feedback-manager | `SkillManagerSetup(feedback_manager=...)` | Storage, routing, policies and learning |
 | mcp-capability-router | `SkillManagerSetup(mcp_runtime=...)` | Registry, retrieval, transport, auth, resilience |
 | refresh-engine | `SkillManagerSetup(refresh_engine=...)` | Source, operation, fingerprint, storage and events |
-| agxai | `SkillManagerSetup(xai_runtime=...)` | Provenance, disclosure, explanation and plugins |
+| agxai | `SkillManagerSetup(xai_runtime=...)` (strict or fail-closed, with a plugin) | Provenance, disclosure, explanation and plugins |
 | retrievalloom | `SkillManagerSetup(discovery=RetrievalLoomDiscoveryProvider(RetrievalLoomDiscoveryConfig(...)))` | Embeddings, reranker, NLI, indexes, stores and retrieval config |
 | xstructured | `GenerateSkillRequest(generator=XStructuredSkillGenerator(XStructuredSkillGeneratorConfig(...)))` | Runnable, repair and structured-output options |
 

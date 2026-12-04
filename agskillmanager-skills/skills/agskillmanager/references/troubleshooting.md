@@ -8,7 +8,14 @@
   good revision is kept.
 - `SkillRollbackError`: a failed write could not be compensated; inspect
   `exceptions[0]` for the original failure and refresh to resynchronize.
-- `SkillManagerClosedError`: the manager was closed; create a new one.
+- `SkillManagerClosedError`: the manager was closed; create a new one. If
+  `aclose()` failed, call it again to retry the resources that failed.
+- `SkillEvidenceError`: AGXAI evidence could not be recorded (nothing changed) or
+  its run could not be finished (the operation was applied).
+- `source_errors` reason withheld or locator `document-<hash>`: a custom source's
+  details are hidden on purpose; check that source's own logs.
+- `SkillConflictError` from PostgreSQL `ensure_schema()`: equivalent active
+  versions such as `1.0` and `1.0.0`; keep one active and call it again.
 - `SkillDependencyError` on large graphs: raise `dependency_max_steps`.
 - Missing capability: register/refresh MCP servers and use exact names or IDs.
 - PostgreSQL on Windows: use an asyncio SelectorEventLoop.

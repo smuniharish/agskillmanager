@@ -23,8 +23,17 @@ generation. The package does not authenticate reviewers.
   evidence of loaded `REJECTED` documents is verified against the feedback store;
   fabricated or mismatched evidence is refused.
 - Error messages of injected components and third-party libraries are withheld
-  from callers, `source_errors`, logs and events; the original error stays chained
-  as `__cause__`.
+  from callers, `source_errors`, logs, events and evidence; the original error
+  stays chained as `__cause__`. Custom sources' locators are hashed and their
+  error text is withheld in `source_errors`, so a source cannot leak a DSN or
+  token through either.
+- Snapshots returned by custom sources and Skills returned by custom registries
+  are revalidated (including `model_construct`-built instances) and checked
+  against the request: a registry answering with another Skill, an inactive or
+  wrong version, or an unsorted or duplicated list is refused. A malformed
+  snapshot fails only its own source; the last good revision is kept.
+- AGXAI evidence is mandatory and strict: an operation whose evidence cannot be
+  recorded is refused. Evidence holds identifiers, digests and states only.
 - Discovery provider results are re-checked by the manager: only `ACTIVE` catalog
   Skills, deduplicated and capped at `top_k`, are returned.
 - Dependency resolution is bounded by `dependency_max_steps`, so adversarial

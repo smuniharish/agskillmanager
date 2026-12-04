@@ -98,3 +98,12 @@ class SkillLifecycleError(SkillManagerError):
 
 class SkillBundleError(SkillManagerError):
     """A SkillBundle could not be built."""
+
+
+class SkillEvidenceError(SkillManagerError):
+    """Mandatory AGXAI evidence of a governed operation could not be recorded.
+
+    Evidence is recorded before a change is applied, so a failure to record
+    it refuses the operation. When only finishing the evidence run fails, the
+    message states that the change was applied.
+    """

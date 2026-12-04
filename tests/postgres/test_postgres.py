@@ -315,6 +315,112 @@ def test_a_2x_table_is_upgraded_in_place() -> None:
     run(scenario)
 
 
+@needs_database
+def test_a_migration_with_equivalent_active_versions_needs_the_operator() -> None:
+    async def scenario(pool: AsyncConnectionPool[Any]) -> None:
+        table = f"test_collide_{uuid4().hex}"
+        short, full = make_skill(version="1.0"), make_skill(version="1.0.0")
+        secret = make_skill(version="2.0", instructions=("Token sk-live-hunter2.",))
+        async with pool.connection() as connection:
+            await connection.execute(
+                sql.SQL(
+                    "CREATE TABLE {} (skill_id text PRIMARY KEY, name text NOT NULL,"
+                    " version text NOT NULL, revision integer NOT NULL, state text NOT NULL,"
+                    " document jsonb NOT NULL)"
+                ).format(sql.Identifier(table))
+            )
+            for skill in (short, full, secret):
+                await connection.execute(
+                    sql.SQL(
+                        "INSERT INTO {} (skill_id, name, version, revision, state, document)"
+                        " VALUES (%s, %s, %s, %s, 'ACTIVE', %s)"
+                    ).format(sql.Identifier(table)),
+                    (
+                        skill.skill_id,
+                        skill.metadata.name,
+                        skill.metadata.version,
+                        skill.revision,
+                        Jsonb(skill.model_dump(mode="json")),
+                    ),
+                )
+        registry = OwnedRegistry(PostgresSkillRegistryConfig(pool=pool, table=table))
+        try:
+            with pytest.raises(SkillConflictError, match="call ensure_schema again") as caught:
+                await registry.ensure_schema()
+            message = str(caught.value)
+            assert f"{short.skill_id} (1.0)" in message
+            assert f"{full.skill_id} (1.0.0)" in message
+            assert "1 groups" in message
+            assert "hunter2" not in message
+            # The failed upgrade changed nothing: no column was added, no row was removed.
+            async with pool.connection() as connection:
+                cursor = await connection.execute(
+                    "SELECT count(*) FROM information_schema.columns"
+                    " WHERE table_name = %s AND column_name = 'version_key'",
+                    (table,),
+                )
+                assert await cursor.fetchone() == (0,)
+                cursor = await connection.execute(
+                    sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))
+                )
+                assert await cursor.fetchone() == (3,)
+                # The operator keeps one ACTIVE revision per group, then retries.
+                await connection.execute(
+                    sql.SQL("UPDATE {} SET state = 'REJECTED' WHERE skill_id = %s").format(
+                        sql.Identifier(table)
+                    ),
+                    (full.skill_id,),
+                )
+            await registry.ensure_schema()
+            lookup = SkillLookup(name=short.metadata.name, version="1.0.0")
+            assert await registry.by_name(lookup) == short
+        finally:
+            await registry.aclose()
+
+    run(scenario)
+
+
+@needs_database
+def test_oversized_stored_documents_are_never_transferred_by_writes() -> None:
+    async def scenario(pool: AsyncConnectionPool[Any]) -> None:
+        table = f"test_oversized_{uuid4().hex}"
+        source = OwnedSource(
+            PostgresSkillSourceConfig(pool=pool, table=table, max_document_bytes=600)
+        )
+        await source.ensure_schema()
+        try:
+            skill = make_skill("huge")
+            stored = "x" * 700
+            async with pool.connection() as connection:
+                await connection.execute(
+                    sql.SQL(
+                        "INSERT INTO {} (source_id, skill_id, document) VALUES (%s, %s, %s)"
+                    ).format(sql.Identifier(table)),
+                    (source.source_id, skill.skill_id, stored),
+                )
+            with pytest.raises(SkillSourceLimitError, match="repair or remove it") as caught:
+                await source.save(save(skill, stored))
+            assert stored not in str(caught.value)
+            with pytest.raises(SkillSourceLimitError, match="repair or remove it"):
+                await source.delete(
+                    DeleteSkillDocumentRequest(skill_id=skill.skill_id, expected=stored)
+                )
+            with pytest.raises(SkillSourceLimitError, match="600-byte"):
+                await source.read(SkillRef(skill_id=skill.skill_id))
+            async with pool.connection() as connection:
+                cursor = await connection.execute(
+                    sql.SQL("SELECT document FROM {} WHERE skill_id = %s").format(
+                        sql.Identifier(table)
+                    ),
+                    (skill.skill_id,),
+                )
+                assert await cursor.fetchone() == (stored,)
+        finally:
+            await source.aclose()
+
+    run(scenario)
+
+
 def save(skill: Skill, expected: str | None = None) -> SaveSkillDocumentRequest:
     return SaveSkillDocumentRequest(
         skill_id=skill.skill_id, document=dump_skill_yaml(skill), expected=expected

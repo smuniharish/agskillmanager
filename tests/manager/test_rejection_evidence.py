@@ -33,7 +33,7 @@ from skill_manager import (
     SkillOrigin,
     SkillSourceError,
 )
-from tests.helpers import FlakyFeedback, MemorySource, RecordingSink, make_skill
+from tests.helpers import FlakyFeedback, MemorySource, RecordingSink, make_skill, memory_key
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -144,7 +144,7 @@ async def test_mismatched_rejection_evidence_is_refused(
     for retain in (False, True):
         found, errors, _ = await loaded(tampered, feedback, retain=retain)
         assert found is None
-        assert "does not cover this Skill revision" in errors[f"memory:{tampered.skill_id}"]
+        assert "does not cover this Skill revision" in errors[memory_key(tampered.skill_id)]
 
 
 @pytest.mark.parametrize(
@@ -160,7 +160,7 @@ async def test_an_event_that_is_not_a_human_rejection_is_refused(
     claimed = governance(skill, rejection_event_id=event_id, reviewer="ana")
     found, errors, _ = await loaded(claimed, feedback)
     assert found is None
-    assert "does not cover" in errors[f"memory:{claimed.skill_id}"]
+    assert "does not cover" in errors[memory_key(claimed.skill_id)]
 
 
 async def test_a_fabricated_event_id_is_refused_unless_unverified_rejections_are_retained(
@@ -172,7 +172,7 @@ async def test_a_fabricated_event_id_is_refused_unless_unverified_rejections_are
     )
     found, errors, sink = await loaded(skill, feedback)
     assert found is None
-    assert "is not recorded" in errors[f"memory:{skill.skill_id}"]
+    assert "is not recorded" in errors[memory_key(skill.skill_id)]
 
     found, errors, sink = await loaded(skill, feedback, retain=True)
     assert found == skill
@@ -187,7 +187,7 @@ async def test_an_unavailable_feedback_store_is_reported_without_its_message(
     feedback.script.always["get"] = FeedbackStoreError(SECRET)
     found, errors, _ = await loaded(skill, feedback)
     assert found is None
-    error = errors[f"memory:{skill.skill_id}"]
+    error = errors[memory_key(skill.skill_id)]
     assert "rejection evidence could not be verified" in error
     assert SECRET not in error
 

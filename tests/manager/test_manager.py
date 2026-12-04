@@ -54,6 +54,7 @@ from skill_manager import (
     SkillValidationError,
     SkillValidator,
 )
+from skill_manager._boundary import WITHHELD
 from tests.helpers import (
     FlakyRegistry,
     MemorySource,
@@ -62,6 +63,7 @@ from tests.helpers import (
     StaticMCPRuntime,
     capability,
     make_skill,
+    memory_key,
 )
 
 if TYPE_CHECKING:
@@ -604,7 +606,9 @@ async def test_scheduler_stop_failures_are_reported(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(scheduler, "stop", stop)
     with pytest.raises(ExceptionGroup) as caught:
         await manager.aclose()
-    assert [str(error) for error in caught.value.exceptions] == ["stuck"]
+    (error,) = caught.value.exceptions
+    assert "stuck" not in str(error)
+    assert str(error.__cause__) == "stuck"
 
 
 async def test_source_documents_are_isolated_and_synced() -> None:
@@ -624,10 +628,10 @@ async def test_source_documents_are_isolated_and_synced() -> None:
             "taken",
         }
         errors = dict(manager.source_errors)
-        assert errors.pop("memory:unreadable.yaml") == "not valid UTF-8"
-        assert "malformed" in errors.pop("memory:broken.yaml")
-        assert "already provided by source 'memory'" in errors.pop("memory:good.yaml")
-        assert "already provided by source 'other'" in errors.pop("memory:taken.yaml")
+        assert errors.pop(memory_key("unreadable.yaml")) == WITHHELD
+        assert "malformed" in errors.pop(memory_key("broken.yaml"))
+        assert "already provided by source 'memory'" in errors.pop(memory_key("good.yaml"))
+        assert "already provided by source 'other'" in errors.pop(memory_key("taken.yaml"))
         assert errors == {}
 
         # An edited revision cannot overwrite the stored one; it is kept and reported.
@@ -635,7 +639,7 @@ async def test_source_documents_are_isolated_and_synced() -> None:
         del source.documents["copy.yaml"], source.documents["good.yaml"]
         with pytest.raises(SkillSourceError):
             await refresh(manager)
-        assert "immutable" in manager.source_errors["memory:edited.yaml"]
+        assert "immutable" in manager.source_errors[memory_key("edited.yaml")]
         assert await manager.load(load(edited.skill_id)) == edited
         assert good.skill_id not in {
             skill.skill_id for skill in await manager.list_skills(SkillQuery())

@@ -119,7 +119,8 @@ request-object APIs of the new major releases of the first-party dependencies.
   mcp-capability-router 3.0.0, refresh-engine 2.0.0, retrievalloom 1.0.0,
   pydantic 2.14.4, packaging 26.4, pyyaml 6.0.4; `langchain` extra: langchain-core
   1.9.0, xstructured 1.0.1; `otel` extra: OpenTelemetry 1.45.3; every dependency
-  group and the `uv_build` backend.
+  group and the `uv_build` backend. Every direct dependency, including
+  `packaging` (`<27`), has an upper bound.
 - Dropped the DeepAgents example and the `tenacity` override: google-genai (pulled in
   only by DeepAgents) requires `tenacity<9.2.0`, while refresh-engine 2.0.0 requires
   `tenacity>=9.2.1`, so the combination is unsupported. The lock now resolves without
@@ -174,6 +175,48 @@ request-object APIs of the new major releases of the first-party dependencies.
 | `XStructuredSkillGenerator(model, repair=r)` | `XStructuredSkillGenerator(XStructuredSkillGeneratorConfig(runnable=model, repair=r))` |
 | `parse_skill_yaml(text)` | `parse_skill_yaml(SkillYamlDocument(content=text))` |
 | `resolve_dependencies(roots, catalog)` | `resolve_dependencies(ResolveDependenciesRequest(roots=roots, catalog=catalog))` |
+
+### Source isolation and secret protection
+
+- `source_errors`, refresh errors, logs and events never carry a custom source's
+  locator or error text: locators become `document-<sha256 prefix>` and reasons are
+  withheld. Errors of injected components are reduced to their type everywhere,
+  including `aclose()` failures.
+- Snapshots of custom sources and answers of custom registries are revalidated at
+  the manager boundary, including `model_construct`-built instances. A malformed
+  snapshot fails only its own source and keeps the last good revision; a registry
+  answering with another, inactive, unordered or duplicated Skill is refused.
+- Every source must have a valid, unique `source_id`.
+
+### AGXAI evidence is mandatory
+
+- Loading, refresh, registration, generation, approval, rejection, removal,
+  discovery and bundles each record evidence and a linked decision (identifiers,
+  revision, content digest, state; never instructions or reviewer text).
+- `xai_runtime` must be `STRICT` or `FAIL_CLOSED` with at least one plugin. The
+  default is a strict runtime with the new, bounded and non-durable
+  `InMemorySkillEvidence` plugin, closed by the manager.
+- New `SkillEvidenceError`: unrecordable evidence refuses the operation before any
+  change; an unfinishable run after success reports that the operation was applied.
+- Decisions carry the request's tenant and the agent thread and run IDs.
+
+### Storage, decisions and lifecycle
+
+- Filesystem sources resolve documents by Skill ID without a preceding `load()`,
+  keep custom filenames on update and delete, refuse Skills defined by several
+  files or a default filename holding another Skill, and treat a root that is a
+  file as an error.
+- PostgreSQL sources enforce `max_document_bytes` in SQL on every read, including
+  inside `save` and `delete`; oversized rows are never transferred.
+- PostgreSQL `ensure_schema()` refuses, transactionally and with an actionable
+  error, to migrate 2.x registry tables holding equivalent active versions.
+- An unkeyed approval or rejection retried after a lost response reuses the closed
+  feedback event of exactly that Skill revision, content and tenant, so evidence is
+  never duplicated.
+- `SkillManager` and `RetrievalLoomDiscoveryProvider` share an explicit lifecycle
+  (open, closing, closed, failed): concurrent closes share one shutdown, a
+  cancelled close never leaves resources half-released, and a failed close can be
+  retried without closing released resources twice.
 
 ## 2.0.0
 

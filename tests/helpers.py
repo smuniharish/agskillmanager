@@ -31,6 +31,7 @@ from skill_manager import (
     StoredSkillDocument,
     dump_skill_yaml,
 )
+from skill_manager._boundary import public_locator
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -53,6 +54,11 @@ if TYPE_CHECKING:
     )
 
 REJECTION_EVENT = "00000000-0000-4000-8000-000000000001"
+
+
+def memory_key(locator: str, source_id: str = "memory") -> str:
+    """Return the public ``source_errors`` key of a custom source document."""
+    return f"{source_id}:{public_locator(locator)}"
 
 
 def make_skill(

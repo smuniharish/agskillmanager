@@ -8,6 +8,11 @@
 | Agent becomes pending on reload | Approval evidence is not verifiable: use a persistent feedback store containing the resolved approval |
 | `SkillRollbackError` | A failed write could not be compensated; inspect `exceptions[0]`, fix the backend and `refresh(RefreshRequest())` |
 | `SkillConflictError` "changed concurrently" / "outside this manager" | Another manager or program changed the document; `refresh(RefreshRequest())` and retry |
+| `SkillEvidenceError` | AGXAI evidence could not be recorded (nothing changed; retry) or a run could not be finished (the operation *was applied*); check the runtime's plugins |
+| `ValueError` from `SkillManagerSetup` about `xai_runtime` | Use `FailureMode.STRICT` or `FAIL_CLOSED` and register at least one `XAIPlugin` |
+| `SkillConflictError` "defined by several documents" | Two files declare one `skill_id`; delete or rename one |
+| `SkillConflictError` from `ensure_schema()` | Equivalent active versions (`1.0`, `1.0.0`); keep one active, then call it again |
+| `source_errors` value is "the reason reported by a custom source is withheld" | Custom-source reasons and locators are hidden; check the source's own logs |
 | `SkillSourceLimitError` | The document is larger than `max_document_bytes`, or the source holds `max_documents` documents |
 | `REJECTED` document ignored on load | Its rejection evidence is not in the feedback store; use a persistent store or set `retain_unverified_rejections=True` |
 | Message "raised by an injected component" | The original error is in `__cause__`; inspect it in secure diagnostics |
