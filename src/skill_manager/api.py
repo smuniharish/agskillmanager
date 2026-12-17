@@ -876,7 +876,7 @@ class SkillManager:
 
     async def _approval_is_recorded(self, skill: Skill) -> bool:
         """Return whether a resolved human approval covers exactly this revision and content."""
-        event = await self._evidence(skill.governance.approval_event_id or "", "approval")
+        event, _ = await self._evidence(skill.governance.approval_event_id or "", "approval")
         return event is not None and _covers(event, skill, approve=True, statuses=_RESOLVED)
 
     async def _verify_rejection(self, skill: Skill) -> None:
@@ -888,14 +888,9 @@ class SkillManager:
                 ``retain_unverified_rejections`` is off.
         """
         event_id = skill.governance.rejection_event_id or ""
-        try:
-            event = await self._evidence(event_id, "rejection")
-        except SkillGovernanceError:
-            if not self._config.retain_unverified_rejections:
-                raise
-            event, reason = None, "unavailable"
-        else:
-            reason = "missing"
+        event, unavailable = await self._evidence(
+            event_id, "rejection", retain_unavailable=self._config.retain_unverified_rejections
+        )
         if event is not None:
             if not _covers(event, skill, approve=False, statuses=_REJECTED) or (
                 event.payload.get("reviewer") != skill.governance.reviewer
@@ -904,6 +899,7 @@ class SkillManager:
             return
         if not self._config.retain_unverified_rejections:
             raise SkillGovernanceError("the rejection event of this Skill is not recorded")
+        reason = "unavailable" if unavailable else "missing"
         logger.warning(
             "skill_rejection_unverified", extra={"skill_id": skill.skill_id, "reason": reason}
         )
@@ -914,11 +910,23 @@ class SkillManager:
             reason=reason,
         )
 
-    async def _evidence(self, event_id: str, kind: str) -> FeedbackEvent | None:
+    async def _evidence(
+        self, event_id: str, kind: str, *, retain_unavailable: bool = False
+    ) -> tuple[FeedbackEvent | None, bool]:
+        """Return verified event data and whether the store was unavailable."""
         try:
-            return await self._feedback.get(FeedbackIdRequest(feedback_id=UUID(event_id)))
+            request = FeedbackIdRequest(feedback_id=UUID(event_id))
+            found = await self._feedback.get(request)
         except Exception as error:
+            if retain_unavailable:
+                return None, True
             raise SkillGovernanceError(f"{kind} evidence could not be verified") from error
+        if found is None:
+            return None, False
+        event = _checked_feedback(found, SkillGovernanceError)
+        if event.feedback_id != request.feedback_id:
+            raise SkillGovernanceError(f"{kind} evidence did not match the recorded event ID")
+        return event, False
 
     def _target_source(self, skill_id: str, source_id: str | None) -> SkillSource | None:
         owner = self._owner.get(skill_id)
@@ -1280,20 +1288,22 @@ class SkillManager:
         reason = request.reason if isinstance(request, ApproveSkillRequest) else request.feedback
         payload = {"decision": decision, "feedback": reason, "reviewer": request.reviewer}
         category = FeedbackCategory.APPROVAL if approve else FeedbackCategory.REJECTION
+        failure = SkillApprovalError if approve else SkillRejectionError
         statuses = _OPEN | {_CLOSED[approve]}
         if request.idempotency_key is None:
+            events = await self._feedback.query(
+                FeedbackQuery(
+                    category=category,
+                    target_type=_SKILL_TARGET,
+                    target_id=skill.skill_id,
+                    newest_first=True,
+                    limit=_DECISION_EVENT_LIMIT,
+                    **scope,
+                )
+            )
             matches = [
                 event
-                for event in await self._feedback.query(
-                    FeedbackQuery(
-                        category=category,
-                        target_type=_SKILL_TARGET,
-                        target_id=skill.skill_id,
-                        newest_first=True,
-                        limit=_DECISION_EVENT_LIMIT,
-                        **scope,
-                    )
-                )
+                for event in (_checked_feedback(item, failure) for item in events)
                 if _tenant_of(event) == scope["tenant_id"]
                 and _covers(event, skill, approve=approve, statuses=statuses)
                 and all(event.payload.get(key) == value for key, value in payload.items())
@@ -1301,7 +1311,7 @@ class SkillManager:
             closed = [event for event in matches if event.status is _CLOSED[approve]]
             if closed or matches:
                 return (closed or matches)[0]
-        event = await self._feedback.submit(
+        submitted = await self._feedback.submit(
             SubmitFeedbackRequest(
                 source=FeedbackSource.HUMAN,
                 category=category,
@@ -1318,9 +1328,11 @@ class SkillManager:
                 idempotency_key=request.idempotency_key,
             )
         )
-        _check_decision_tenant(event, scope["tenant_id"], approve=approve)
-        if not _covers(event, skill, approve=approve, statuses=statuses):
-            failure = SkillApprovalError if approve else SkillRejectionError
+        event = _checked_feedback(submitted, failure)
+        _check_decision_tenant(event, scope["tenant_id"], failure)
+        if event.idempotency_key != request.idempotency_key or not _covers(
+            event, skill, approve=approve, statuses=statuses
+        ):
             raise failure(
                 f"the idempotency key of this {'approval' if approve else 'rejection'} belongs"
                 " to another or a closed feedback event; use a new key"
@@ -1336,17 +1348,19 @@ class SkillManager:
         if request.idempotency_key is None or recorded is None:
             return None
         scope = _tenant_scope(request)
+        failure = SkillApprovalError if approve else SkillRejectionError
         try:
             events = await self._feedback.query(
                 FeedbackQuery(idempotency_key=request.idempotency_key, limit=1, **scope)
             )
         except Exception as error:
-            failure = SkillApprovalError if approve else SkillRejectionError
             raise failure("the decision could not be checked for a replay") from error
         if not events:
             return None
-        event = events[0]
-        _check_decision_tenant(event, scope["tenant_id"], approve=approve)
+        event = _checked_feedback(events[0], failure)
+        _check_decision_tenant(event, scope["tenant_id"], failure)
+        if event.idempotency_key != request.idempotency_key:
+            return None
         return recorded if str(event.feedback_id) == recorded else None
 
     async def _abandon_if_superseded(
@@ -1406,16 +1420,7 @@ class SkillManager:
         feedback: list[SkillFeedback] = []
         for item in events:
             try:
-                # Pydantic trusts existing model instances, including the target and context.
-                data = (
-                    {
-                        key: dict(value) if isinstance(value, BaseModel) else value
-                        for key, value in item
-                    }
-                    if isinstance(item, FeedbackEvent)
-                    else None
-                )
-                event = FeedbackEvent.model_validate(data, strict=True)
+                event = _checked_feedback(item, SkillGenerationError)
                 if _tenant_of(event) != scope["tenant_id"] or not _matches_review(
                     event, parent.skill_id, category=FeedbackCategory.REJECTION, statuses=_REJECTED
                 ):
@@ -1428,7 +1433,7 @@ class SkillManager:
                         created_at=event.created_at,
                     )
                 )
-            except ValidationError:
+            except (SkillGenerationError, ValidationError):
                 logger.warning(
                     "skill_rejection_feedback_invalid", extra={"skill_id": parent.skill_id}
                 )
@@ -1752,9 +1757,24 @@ def _tenant_of(value: FeedbackEvent | _Scoped) -> str | None:
     return None if context is None else context.tenant_id
 
 
-def _check_decision_tenant(event: FeedbackEvent, tenant: str | None, *, approve: bool) -> None:
+def _checked_feedback(value: object, failure: type[SkillManagerError]) -> FeedbackEvent:
+    """Revalidate the event and its nested target, context and provenance."""
+    # Pydantic trusts existing instances; validate their fields rather than the instances.
+    data = (
+        {key: dict(item) if isinstance(item, BaseModel) else item for key, item in value}
+        if isinstance(value, FeedbackEvent)
+        else None
+    )
+    try:
+        return FeedbackEvent.model_validate(data, strict=True)
+    except ValidationError as error:
+        raise failure("feedback manager returned an invalid feedback event") from error
+
+
+def _check_decision_tenant(
+    event: FeedbackEvent, tenant: str | None, failure: type[SkillManagerError]
+) -> None:
     if _tenant_of(event) != tenant:
-        failure = SkillApprovalError if approve else SkillRejectionError
         raise failure("the decision feedback is outside the request's tenant scope")
 
 

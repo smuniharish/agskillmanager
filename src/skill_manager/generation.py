@@ -8,12 +8,14 @@ from typing import Annotated, Any
 from feedback_manager import ExecutionContext
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from skill_manager._frozen import FrozenDict, FrozenJson
+from skill_manager._frozen import FrozenDict, SafeJson
 from skill_manager.models import Skill
 
 
 class SkillFeedback(BaseModel):
     """One rejection recorded against a parent Skill revision.
+
+    Payload and metadata are immutable JSON without credential-like keys.
 
     Attributes:
         feedback_id: The feedback-manager event ID.
@@ -25,8 +27,8 @@ class SkillFeedback(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     feedback_id: str
-    payload: FrozenJson = Field(default_factory=FrozenDict)
-    metadata: FrozenJson = Field(default_factory=FrozenDict)
+    payload: SafeJson = Field(default_factory=FrozenDict)
+    metadata: SafeJson = Field(default_factory=FrozenDict)
     created_at: AwareDatetime
 
 

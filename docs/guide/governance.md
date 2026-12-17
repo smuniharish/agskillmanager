@@ -58,6 +58,9 @@ first); without one, only rejections recorded without a tenant are. The context 
 also forwarded to the generator as `SkillGenerationRequest.execution_context` and
 correlates the AGXAI run. The Skill catalog itself is shared, so a revision of a
 Skill rejected in one tenant never receives another tenant's reviewer feedback.
+Malformed feedback and events with credential-like keys in their payload or
+metadata are skipped and logged without exposing the feedback. The query limit
+still applies before these events are dropped.
 The result gets a **new** `skill_id`, `revision = parent.revision + 1`, origin
 `AGENT` and the parent in `provenance.parent_skill_ids`. A revision is never
 auto-approved because of its parent. Rejected revisions remain inspectable and
@@ -140,7 +143,8 @@ the feedback manager:
   `False` (the default) excludes the document; `True` keeps it (rejection history
   survives a feedback store without the event, such as the in-memory default after
   a restart) and emits a `skill.rejection.unverified` event with the reason
-  (`missing` or `unavailable`). Mismatched evidence is refused under both settings.
+  (`missing` or `unavailable`). Malformed or mismatched evidence is refused under
+  both settings.
 
 The default `FeedbackManager` keeps events **in memory**. After a restart it cannot
 verify earlier approvals, so agent `ACTIVE` Skills return to review. Inject a
