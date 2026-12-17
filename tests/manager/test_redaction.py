@@ -115,7 +115,8 @@ async def test_foreign_errors_of_a_custom_source_are_withheld_everywhere(
 ) -> None:
     caplog.set_level(logging.DEBUG)
     sink, plugin = RecordingSink(), InMemorySkillEvidence()
-    runtime = XAIRuntime(XAIConfig(failure_mode=FailureMode.STRICT), plugins=(plugin,))
+    runtime = XAIRuntime(XAIConfig(failure_mode=FailureMode.STRICT))
+    runtime.plugins.add(plugin)
     manager = SkillManager(
         SkillManagerSetup(
             sources=(LeakySource(chained_failure()),), observability_sink=sink, xai_runtime=runtime

@@ -42,7 +42,10 @@ from agxai import (
     DecisionType,
     EvidenceInput,
     EvidenceType,
+    ExecutionContext,
     FailureMode,
+    FinishRunRequest,
+    StartRunRequest,
     XAIConfig,
     XAIRuntime,
 )
@@ -57,6 +60,7 @@ if TYPE_CHECKING:
     from uuid import UUID
 
     from agxai import Run
+    from feedback_manager import ExecutionContext as FeedbackExecutionContext
 
 logger = logging.getLogger(__name__)
 APPLICATION_ID = "agskillmanager"
@@ -67,11 +71,9 @@ type EvidenceValue = str | int | bool
 def default_runtime() -> XAIRuntime:
     """Return the runtime used when none is configured: strict, evidence kept in memory."""
     logger.info("skill_evidence_in_memory")
-    return XAIRuntime(
-        XAIConfig(failure_mode=FailureMode.STRICT),
-        application_id=APPLICATION_ID,
-        plugins=(InMemorySkillEvidence(),),
-    )
+    runtime = XAIRuntime(XAIConfig(application_id=APPLICATION_ID, failure_mode=FailureMode.STRICT))
+    runtime.plugins.add(InMemorySkillEvidence())
+    return runtime
 
 
 def check_runtime(runtime: XAIRuntime) -> None:
@@ -173,8 +175,7 @@ class Recorder:
             evidence_id = ledger.pending.get(key)
             if evidence_id is None:
                 evidence = await self._runtime.record_evidence(
-                    EvidenceInput(evidence_type=evidence_type, summary=summary, metadata=details),
-                    run=self._run,
+                    EvidenceInput(evidence_type=evidence_type, summary=summary, metadata=details)
                 )
                 evidence_id = ledger.pending[key] = evidence.id
             await self._runtime.record_decision(
@@ -183,8 +184,7 @@ class Recorder:
                     decision_type=decision_type,
                     evidence_ids=(evidence_id,),
                     metadata=details,
-                ),
-                run=self._run,
+                )
             )
             del ledger.pending[key]
             ledger.decided.add(key)
@@ -192,7 +192,10 @@ class Recorder:
 
 @asynccontextmanager
 async def evidence_run(
-    runtime: XAIRuntime, operation: str, context: Mapping[str, str], ledger: EvidenceLedger
+    runtime: XAIRuntime,
+    operation: str,
+    context: FeedbackExecutionContext | None,
+    ledger: EvidenceLedger,
 ) -> AsyncGenerator[Recorder]:
     """Scope one governed operation to an AGXAI run.
 
@@ -204,7 +207,7 @@ async def evidence_run(
     Args:
         runtime: The manager's runtime.
         operation: The operation name, recorded as the selected action.
-        context: Correlation metadata, such as tenant and thread IDs.
+        context: The feedback context used to correlate the run with the calling agent.
         ledger: The pairs already recorded per run, owned by the manager.
 
     Raises:
@@ -216,9 +219,25 @@ async def evidence_run(
     if current is not None:
         yield Recorder(runtime, current, operation, ledger)
         return
+    metadata = {"component": APPLICATION_ID, "operation": operation}
+    tenant_id = runtime.config.tenant_id
+    if context is not None:
+        if context.tenant_id is not None:
+            tenant_id = context.tenant_id
+        if context.thread_id is not None:
+            metadata["agent_thread_id"] = context.thread_id
+        if context.run_id is not None:
+            metadata["agent_run_id"] = context.run_id
     try:
         run = await runtime.start_run(
-            {"metadata": {"component": APPLICATION_ID, "operation": operation, **context}}
+            StartRunRequest(
+                context=ExecutionContext(
+                    application_id=runtime.config.application_id,
+                    tenant_id=tenant_id,
+                    graph_id=runtime.config.graph_id,
+                    metadata=metadata,
+                )
+            )
         )
     except Exception as error:
         raise SkillEvidenceError(
@@ -242,7 +261,9 @@ async def _finish(
     # AGXAI records the error's message as evidence; it must never be a foreign message.
     error = None if cancelled or outcome is None else public_error(outcome)
     try:
-        await run_to_completion(runtime.finish_run(run, error, cancelled=cancelled))
+        await run_to_completion(
+            runtime.finish_run(FinishRunRequest(run=run, error=error, cancelled=cancelled))
+        )
     except Exception as error:
         logger.warning(
             "skill_evidence_run_unfinished",

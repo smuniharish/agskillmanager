@@ -166,7 +166,7 @@ async def main() -> None:
             )
         )
     )
-    feedback = FeedbackManager(learning=False)
+    feedback = FeedbackManager()
     mcp = MCPRuntime(
         RuntimeConfig(
             registry=InMemoryRegistry(),
@@ -190,11 +190,14 @@ async def main() -> None:
     )
     evidence = InMemorySkillEvidence(InMemorySkillEvidenceConfig(max_artifacts=1_000))
     xai = XAIRuntime(
-        XAIConfig(failure_mode=FailureMode.STRICT, redact_emails=True),
-        application_id="skill-customization",
-        tenant_id="example",
-        plugins=(evidence,),
+        XAIConfig(
+            application_id="skill-customization",
+            tenant_id="example",
+            failure_mode=FailureMode.STRICT,
+            redact_emails=True,
+        )
     )
+    xai.plugins.add(evidence)
     discovery = discovery_provider()
     config = SkillManagerConfig(
         require_human_approval=True,

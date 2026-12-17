@@ -35,7 +35,10 @@ if TYPE_CHECKING:
 _xstructured = optional_import("xstructured", "langchain")
 _Embeddings = optional_import("langchain_core.embeddings", "langchain").Embeddings
 _Runnable = optional_import("langchain_core.runnables", "langchain").Runnable
-_RESERVED_OPTIONS = frozenset({"schema", "multiple", "multiple_envelopes", "repair"})
+_RESERVED_OPTIONS = frozenset(
+    {"schema", "target", "multiple", "multiple_envelopes", "runnable", "repair", "parser"}
+)
+_PARSER_OPTIONS = ("envelope", "schema_options", "recovery", "decoder")
 
 
 class _Config(BaseModel):
@@ -79,8 +82,8 @@ class XStructuredSkillGeneratorConfig(_Config):
         runnable: The LangChain model or chain, for example ``ChatOpenAI(...)``.
         repair: Optional runnable that repairs invalid output.
         name: Provenance source recorded on generated Skills.
-        options: Any other `xstructured.with_xstructured_output` keyword
-            option, such as ``parser_config``, ``repair_config``,
+        options: Parser and runnable options from xstructured, such as
+            ``parser_config``, ``repair_config``,
             ``schema_options``, ``envelope``, ``renderer`` or ``observer``;
             stored as a read-only mapping.
     """
@@ -226,8 +229,18 @@ class XStructuredSkillGenerator(SkillGenerator):
 
     def __init__(self, config: XStructuredSkillGeneratorConfig) -> None:
         self._name = config.name
+        options = dict(config.options)
+        parser_options = {key: options.pop(key) for key in _PARSER_OPTIONS if key in options}
+        parser_config = options.pop("parser_config", None)
+        if parser_config is not None:
+            parser_options["config"] = parser_config
         self._structured = _xstructured.with_xstructured_output(
-            config.runnable, _SkillDraft, repair=config.repair, **config.options
+            _xstructured.RunnableRequest(
+                runnable=config.runnable,
+                parser=_xstructured.ParserRequest(target=_SkillDraft, **parser_options),
+                repair=config.repair,
+                **options,
+            )
         )
 
     @property

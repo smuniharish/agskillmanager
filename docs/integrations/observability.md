@@ -99,14 +99,16 @@ Without `xai_runtime`, the manager creates a strict runtime with an
 **not durable**: it is bounded (`InMemorySkillEvidenceConfig(max_artifacts=...)`,
 default 10,000; `dropped` counts discarded artifacts) and lost on restart. For
 audit-grade provenance, inject an `XAIRuntime` whose plugins persist evidence;
-an injected runtime stays open for its owner.
+register them with `runtime.plugins.add(plugin)` and put runtime identity settings
+in `XAIConfig`. An injected runtime stays open for its owner.
 
 Operations join a run already active in the caller's context, otherwise each gets
 its own run. `ExecutionContext.tenant_id` of approval, rejection and generation requests
 becomes the decision's tenant, and its `thread_id`/`run_id` are recorded as
 `agent_thread_id`/`agent_run_id`. Use `with runtime.collect_runs() as runs:`
 around operations, then
-`await runtime.explain_decision(ExplanationRequest(decision_id=decision.id), run=run)`.
+`await runtime.explain_decision(ExplanationRequest(decision_id=decision.id))`
+while the recorded run is still in scope.
 
 OTel sink failures are logged and retained in `observability_errors`; successful
 business operations remain successful. Evidence failures are never swallowed.

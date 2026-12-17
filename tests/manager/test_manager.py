@@ -11,10 +11,13 @@ from pydantic import ValidationError
 from refresh_engine import (
     RefreshEngine,
     RefreshError,
+    RefreshIssue,
+    RefreshPhase,
     RefreshRequest,
     RefreshResult,
     RefreshStatus,
     SchedulerState,
+    TriggerSource,
 )
 
 from skill_manager import (
@@ -115,6 +118,11 @@ class FakeRefreshEngine(RefreshEngine):
         if isinstance(self.outcome, Exception):
             raise self.outcome
         now = datetime.now(UTC)
+        errors = (
+            (RefreshIssue(phase=RefreshPhase.EXECUTION, message="test refresh failed"),)
+            if self.outcome in (RefreshStatus.PARTIAL, RefreshStatus.FAILED)
+            else ()
+        )
         return RefreshResult(
             refresh_id="refresh",
             request=request,
@@ -122,6 +130,7 @@ class FakeRefreshEngine(RefreshEngine):
             started_at=now,
             completed_at=now,
             duration=0.0,
+            errors=errors,
         )
 
 
@@ -584,7 +593,10 @@ class EventSink(RecordingSink):
 
 async def test_scheduled_refresh_runs_and_stops_on_close(source: MemorySource) -> None:
     sink = EventSink("skill.refresh.completed")
-    manager = SkillManager(SkillManagerSetup(sources=(source,), observability_sink=sink))
+    engine = FakeRefreshEngine(RefreshStatus.SUCCESS)
+    manager = SkillManager(
+        SkillManagerSetup(sources=(source,), observability_sink=sink, refresh_engine=engine)
+    )
     scheduler = await manager.schedule_refresh(
         ScheduleRefreshRequest(interval=3600, run_immediately=True, metadata={"job": "nightly"})
     )
@@ -592,6 +604,9 @@ async def test_scheduled_refresh_runs_and_stops_on_close(source: MemorySource) -
         await manager.schedule_refresh(ScheduleRefreshRequest(interval=1))
     await sink.seen.wait()
     await manager.aclose()
+    (request,) = engine.requests
+    assert request.trigger is TriggerSource.SCHEDULED
+    assert request.metadata == {"job": "nightly"}
     assert scheduler.state is SchedulerState.STOPPED
 
 

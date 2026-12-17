@@ -131,22 +131,20 @@ request-object APIs of the new major releases of the first-party dependencies.
   and an `EventPublisher`; `refresh` accepts any `RefreshRequest`.
 - `BuildBundleRequest.metadata` is merged into `SkillBundle.metadata`.
 - OpenTelemetry: `instrumentation_name` and `counter_name`.
-- xstructured: `XStructuredSkillGeneratorConfig.options` forwards any other
-  `with_xstructured_output` option (`parser_config`, `repair_config`,
+- xstructured: `XStructuredSkillGeneratorConfig.options` forwards parser and
+  runnable options (`parser_config`, `repair_config`,
   `inject_instructions`, `observer`, ...).
 - `SkillRegistry.all(SkillQuery)` filters by origin as well as state; the PostgreSQL
   registry does both in SQL.
 
 ### Dependencies
 
-- Raised to the latest releases: agxai 2.0.1, feedback-manager 0.3.1,
-  mcp-capability-router 3.0.0, refresh-engine 2.0.0, retrievalloom 1.0.0,
-  pydantic 2.14.4, packaging 26.4, pyyaml 6.0.4; `langchain` extra: langchain-core
-  1.9.0, xstructured 1.0.1; `otel` extra: OpenTelemetry 1.45.3; every dependency
-  group and the `uv_build` backend. Every direct dependency, including
-  `packaging` (`<27`), has an upper bound.
+- Refreshed the PyPI dependencies and lockfile, including every extra, development
+  group and the `uv_build` backend. The core now uses agxai 2.0.2,
+  feedback-manager 0.4.0, mcp-capability-router 3.0.1, refresh-engine 3.0.0
+  and retrievalloom 1.1.0.
 - Dropped the DeepAgents example and the `tenacity` override: google-genai (pulled in
-  only by DeepAgents) requires `tenacity<9.2.0`, while refresh-engine 2.0.0 requires
+  only by DeepAgents) required `tenacity<9.2.0`, while refresh-engine requires
   `tenacity>=9.2.1`, so the combination is unsupported. The lock now resolves without
   overrides.
 - Added a multi-stage, non-root `Containerfile` (Podman/Docker) and a manual

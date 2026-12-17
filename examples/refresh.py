@@ -7,10 +7,10 @@ import asyncio
 from _shared import show
 from refresh_engine import (
     DiscoveryResult,
-    PlanAction,
     RefreshEngine,
     RefreshEngineConfig,
     RefreshMode,
+    RefreshOperationContext,
     RefreshRequest,
     Resource,
     ResourceSnapshot,
@@ -28,13 +28,8 @@ class CatalogResources(ResourceSource):
         return ResourceSnapshot(resource.resource_id, content={"catalog_version": 1})
 
 
-async def apply_refresh(
-    resource: Resource,
-    snapshot: ResourceSnapshot | None,
-    action: PlanAction,
-    request: RefreshRequest,
-) -> None:
-    show("Catalog refreshed", {"resource": resource.resource_id})
+async def apply_refresh(context: RefreshOperationContext) -> None:
+    show("Catalog refreshed", {"resource": context.resource.resource_id})
 
 
 async def main() -> None:

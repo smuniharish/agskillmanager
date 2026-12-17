@@ -21,11 +21,8 @@ from skill_manager import (
 
 async def main() -> None:
     evidence = InMemorySkillEvidence()
-    runtime = XAIRuntime(
-        XAIConfig(failure_mode=FailureMode.STRICT),
-        application_id="xai-example",
-        plugins=(evidence,),
-    )
+    runtime = XAIRuntime(XAIConfig(application_id="xai-example", failure_mode=FailureMode.STRICT))
+    runtime.plugins.add(evidence)
     try:
         with runtime.collect_runs() as runs:
             async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
@@ -36,7 +33,7 @@ async def main() -> None:
         for run in runs:
             for decision in run.decisions:
                 explanation = await runtime.explain_decision(
-                    ExplanationRequest(decision_id=decision.id), run=run
+                    ExplanationRequest(decision_id=decision.id)
                 )
                 show("Decision explanation", explanation.model_dump(mode="json"))
         show("Evidence artifacts kept", len(evidence.artifacts))

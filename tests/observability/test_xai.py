@@ -13,6 +13,8 @@ from agxai import (
     DecisionType,
     Evidence,
     FailureMode,
+    FinishRunRequest,
+    StartRunRequest,
     XAIConfig,
     XAIPlugin,
     XAIRuntime,
@@ -68,7 +70,9 @@ class Collected(XAIPlugin):
 
 
 def strict(plugin: XAIPlugin | None = None) -> XAIRuntime:
-    return XAIRuntime(XAIConfig(failure_mode=FailureMode.STRICT), plugins=(plugin or Collected(),))
+    runtime = XAIRuntime(XAIConfig(failure_mode=FailureMode.STRICT))
+    runtime.plugins.add(plugin or Collected())
+    return runtime
 
 
 def pending(name: str = "summarize-ticket") -> RegisterSkillRequest:
@@ -131,27 +135,32 @@ async def test_the_default_runtime_keeps_evidence_in_memory_and_is_closed() -> N
         await manager.register_skill(pending())
     assert any(isinstance(item, Decision) for item in plugin.artifacts)
     with pytest.raises(Exception, match="closed"):
-        await runtime.start_run({})
+        await runtime.start_run(StartRunRequest())
 
 
 async def test_an_injected_runtime_is_left_open_for_its_owner() -> None:
     runtime = strict()
     async with SkillManager(SkillManagerSetup(xai_runtime=runtime)):
         pass
-    run = await runtime.start_run({})
-    await runtime.finish_run(run)
+    run = await runtime.start_run(StartRunRequest())
+    await runtime.finish_run(FinishRunRequest(run=run))
     await runtime.close()
 
 
 @pytest.mark.parametrize(
-    ("runtime", "message"),
+    ("failure_mode", "has_plugin", "message"),
     [
-        (XAIRuntime(XAIConfig(failure_mode=FailureMode.FAIL_OPEN), plugins=(Collected(),)), "FAIL"),
-        (XAIRuntime(XAIConfig(failure_mode=FailureMode.FAIL_CLOSED)), "XAIPlugin"),
+        (FailureMode.FAIL_OPEN, True, "FAIL"),
+        (FailureMode.FAIL_CLOSED, False, "XAIPlugin"),
     ],
     ids=["fail-open", "no-plugin"],
 )
-def test_a_runtime_that_could_lose_evidence_is_refused(runtime: XAIRuntime, message: str) -> None:
+def test_a_runtime_that_could_lose_evidence_is_refused(
+    failure_mode: FailureMode, has_plugin: bool, message: str
+) -> None:
+    runtime = XAIRuntime(XAIConfig(failure_mode=failure_mode))
+    if has_plugin:
+        runtime.plugins.add(Collected())
     with pytest.raises(ValueError, match=message):
         SkillManagerSetup(xai_runtime=runtime)
 
@@ -160,19 +169,23 @@ async def test_operations_join_the_callers_run() -> None:
     plugin = Collected()
     runtime = strict(plugin)
     async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
-        run = await runtime.start_run({})
+        run = await runtime.start_run(StartRunRequest())
         with runtime.activate_run(run):
             await manager.register_skill(pending())
             assert runtime.current_run is run
-        await runtime.finish_run(run)
+        await runtime.finish_run(FinishRunRequest(run=run))
     await runtime.close()
     (decision,) = [item for item in plugin.decisions() if item.selected_action == "register_skill"]
     assert decision.context.run_id == run.run_id
 
 
-async def test_a_decision_is_correlated_with_the_agent_run() -> None:
-    runtime = strict()
-    context = ExecutionContext(tenant_id="acme", thread_id="thread-7", run_id="run-9")
+@pytest.mark.parametrize(("tenant", "expected_tenant"), [("acme", "acme"), (None, "configured")])
+async def test_a_decision_is_correlated_with_the_agent_run(
+    tenant: str | None, expected_tenant: str
+) -> None:
+    runtime = XAIRuntime(XAIConfig(tenant_id="configured", failure_mode=FailureMode.STRICT))
+    runtime.plugins.add(Collected())
+    context = ExecutionContext(tenant_id=tenant, thread_id="thread-7", run_id="run-9")
     with runtime.collect_runs() as runs:
         async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
             skill = await manager.register_skill(pending())
@@ -185,7 +198,7 @@ async def test_a_decision_is_correlated_with_the_agent_run() -> None:
     (decision,) = [
         item for run in runs for item in run.decisions if item.selected_action == "approve_skill"
     ]
-    assert decision.context.tenant_id == "acme"
+    assert decision.context.tenant_id == expected_tenant
     assert decision.context.metadata["agent_thread_id"] == "thread-7"
     assert decision.context.metadata["agent_run_id"] == "run-9"
 
@@ -276,7 +289,9 @@ async def test_a_cancelled_operation_finishes_a_cancelled_run(
             await task
         monkeypatch.undo()
     assert finish.await_args is not None
-    assert finish.await_args.kwargs == {"cancelled": True}
+    (request,) = finish.await_args.args
+    assert request.cancelled
+    assert request.run.execution.status is request.status
     await runtime.close()
 
 
@@ -297,7 +312,7 @@ async def test_a_retry_in_the_callers_run_resumes_without_duplicates(
     request = pending()
     async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
         await manager.list_skills(SkillQuery())
-        run = await runtime.start_run({})
+        run = await runtime.start_run(StartRunRequest())
         with runtime.activate_run(run):
             monkeypatch.setattr(
                 runtime, "record_decision", AsyncMock(side_effect=RuntimeError("offline"))
@@ -307,7 +322,7 @@ async def test_a_retry_in_the_callers_run_resumes_without_duplicates(
             assert await manager.list_skills(SkillQuery(states=frozenset({PENDING}))) == ()
             monkeypatch.setattr(runtime, "record_decision", decide)
             await manager.register_skill(request)
-        await runtime.finish_run(run)
+        await runtime.finish_run(FinishRunRequest(run=run))
     await runtime.close()
     (evidence,), (decision,) = register_pairs(plugin)
     assert decision.evidence_ids == (evidence.id,)
@@ -329,7 +344,7 @@ async def test_a_retry_after_cancellation_between_the_records_reuses_the_evidenc
     request = pending()
     async with SkillManager(SkillManagerSetup(xai_runtime=runtime)) as manager:
         await manager.list_skills(SkillQuery())
-        run = await runtime.start_run({})
+        run = await runtime.start_run(StartRunRequest())
         with runtime.activate_run(run):
             monkeypatch.setattr(runtime, "record_decision", hang)
             task = asyncio.create_task(manager.register_skill(request))
@@ -339,7 +354,7 @@ async def test_a_retry_after_cancellation_between_the_records_reuses_the_evidenc
                 await task
             monkeypatch.setattr(runtime, "record_decision", decide)
             await manager.register_skill(request)
-        await runtime.finish_run(run)
+        await runtime.finish_run(FinishRunRequest(run=run))
     await runtime.close()
     (evidence,), (decision,) = register_pairs(plugin)
     assert decision.evidence_ids == (evidence.id,)
@@ -461,13 +476,13 @@ async def test_a_retry_after_the_change_failed_records_no_new_evidence() -> None
     request = pending()
     async with SkillManager(SkillManagerSetup(xai_runtime=runtime, registry=registry)) as manager:
         await manager.list_skills(SkillQuery())
-        run = await runtime.start_run({})
+        run = await runtime.start_run(StartRunRequest())
         with runtime.activate_run(run):
             registry.script.fail("put", OSError("offline"))
             with pytest.raises(SkillManagerError):
                 await manager.register_skill(request)
             await manager.register_skill(request)
-        await runtime.finish_run(run)
+        await runtime.finish_run(FinishRunRequest(run=run))
     await runtime.close()
     # The decision to register this revision was recorded once; the retry applied it.
     (evidence,), (decision,) = register_pairs(plugin)

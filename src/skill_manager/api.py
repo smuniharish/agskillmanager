@@ -33,6 +33,7 @@ from refresh_engine import (
     RefreshRequest,
     RefreshResult,
     RefreshStatus,
+    SchedulerConfig,
     TriggerSource,
 )
 
@@ -676,10 +677,12 @@ class SkillManager:
                 )
 
             scheduler = AsyncScheduler(
-                scheduled_refresh,
-                request.interval,
-                events=request.events,
-                run_immediately=request.run_immediately,
+                SchedulerConfig(
+                    callback=scheduled_refresh,
+                    interval=request.interval,
+                    events=request.events,
+                    run_immediately=request.run_immediately,
+                )
             )
             await scheduler.start()
             self._scheduler = scheduler
@@ -746,7 +749,8 @@ class SkillManager:
     def _evidence_run(
         self, operation: str, request: _Scoped | None = None
     ) -> AbstractAsyncContextManager[Recorder]:
-        return evidence_run(self._xai, operation, _correlation(request), self._evidence_ledger)
+        context = None if request is None else request.execution_context
+        return evidence_run(self._xai, operation, context, self._evidence_ledger)
 
     async def _lookup(self, request: LoadSkillRequest) -> Skill:
         key = request.name_or_skill_id
@@ -1720,19 +1724,6 @@ def _facts(skill: Skill) -> dict[str, EvidenceValue]:
         "lifecycle_state": skill.lifecycle.state.value,
         "origin": skill.provenance.origin.value,
     }
-
-
-def _correlation(request: _Scoped | None) -> dict[str, str]:
-    """Return the AGXAI run metadata that correlates a decision with the caller's agent run."""
-    context = None if request is None else request.execution_context
-    if context is None:
-        return {}
-    fields = {
-        "xai_tenant_id": context.tenant_id,
-        "agent_thread_id": context.thread_id,
-        "agent_run_id": context.run_id,
-    }
-    return {key: value for key, value in fields.items() if value is not None}
 
 
 def _tenant_scope(request: _Scoped) -> dict[str, Any]:

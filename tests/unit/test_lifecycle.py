@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from agxai import StartRunRequest
 
 from skill_manager import SkillManager, SkillManagerClosedError, SkillQuery
 from skill_manager._lifecycle import Lifecycle, LifecycleState
@@ -221,4 +222,4 @@ async def test_a_cancelled_manager_close_still_releases_its_resources() -> None:
         await closer
     await manager.aclose()
     with pytest.raises(Exception, match="closed"):
-        await runtime.start_run({})
+        await runtime.start_run(StartRunRequest())

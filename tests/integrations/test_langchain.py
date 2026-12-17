@@ -10,7 +10,7 @@ from langchain_core.embeddings import DeterministicFakeEmbedding, Embeddings
 from langchain_core.runnables import RunnableLambda
 from pydantic import ValidationError
 from retrievalloom import Components, EngineSetup
-from xstructured import XStructuredError
+from xstructured import ParserConfig, RepairConfig, XStructuredError
 
 from skill_manager import (
     DiscoverSkillsRequest,
@@ -130,13 +130,41 @@ async def test_xstructured_options_are_forwarded_and_reserved_ones_refused() -> 
 
     generator = XStructuredSkillGenerator(
         XStructuredSkillGeneratorConfig(
-            runnable=RunnableLambda(answer), options={"inject_instructions": False}
+            runnable=RunnableLambda(answer),
+            options={"inject_instructions": False, "parser_config": None},
         )
     )
     await generator.generate(SkillGenerationRequest(input="write a skill"))
     assert prompts == ["write a skill"]
-    with pytest.raises(ValidationError, match="schema"):
-        XStructuredSkillGeneratorConfig(runnable=RunnableLambda(answer), options={"schema": dict})
+    for reserved in ("schema", "parser"):
+        with pytest.raises(ValidationError, match=reserved):
+            XStructuredSkillGeneratorConfig(
+                runnable=RunnableLambda(answer), options={reserved: dict}
+            )
+
+
+async def test_xstructured_repairs_an_output_missing_its_required_envelope() -> None:
+    skill = make_skill()
+    answer = draft_json(skill)
+    repair_inputs: list[object] = []
+
+    def repair(prompt: object) -> str:
+        repair_inputs.append(prompt)
+        return f"<xstructured>{answer}</xstructured>"
+
+    generator = XStructuredSkillGenerator(
+        XStructuredSkillGeneratorConfig(
+            runnable=RunnableLambda(lambda _: answer),
+            repair=RunnableLambda(repair),
+            options={
+                "parser_config": ParserConfig(require_envelope=True),
+                "repair_config": RepairConfig(max_attempts=1),
+            },
+        )
+    )
+    repaired = await generator.generate(SkillGenerationRequest(input="write a skill"))
+    assert len(repair_inputs) == 1
+    assert repaired.model_dump(include=DRAFT_FIELDS) == skill.model_dump(include=DRAFT_FIELDS)
 
 
 class ScriptedEmbeddings(Embeddings):
