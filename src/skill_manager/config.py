@@ -50,8 +50,9 @@ class SkillManagerConfig(BaseModel):
             when it revises a parent Skill.
         dependency_max_steps: Candidate selections one dependency resolution
             may try before giving up, bounding worst-case backtracking.
-        error_history_size: Observability and XAI failures retained on
-            `SkillManager.observability_errors`.
+        error_history_size: Observability sink failures retained on
+            `SkillManager.observability_errors`. XAI evidence failures are handled
+            separately through `SkillEvidenceError`.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)

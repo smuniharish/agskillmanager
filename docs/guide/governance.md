@@ -50,7 +50,8 @@ optional `reason`.
 ## Revisions and lineage
 
 Only a `REJECTED` Skill can be revised: `GenerateSkillRequest(parent_skill_id=...)`
-passes the parent and up to `feedback_context_limit` rejections to the generator.
+passes the parent and up to `feedback_context_limit` closed human rejections of
+that Skill to the generator.
 Rejections are scoped by the request's `execution_context`: with a `tenant_id`, only
 that tenant's rejections are passed (the limit applies within the tenant, newest
 first); without one, only rejections recorded without a tenant are. The context is
@@ -112,12 +113,13 @@ failure completes the decision exactly once and never records duplicate evidence
 | Resolve / reject | Open `HANDLED` event; Skill pending again (compensated) | Applies and closes the same event |
 | Response lost after success | Closed event; Skill decided | With the same `idempotency_key`: returns the decided Skill |
 
-Without an `idempotency_key`, the manager resumes the newest open event for the
-same Skill revision, content digest, decision, reviewer and reason. With a key,
-feedback-manager deduplicates the submission by that key, and a key that belongs
-to an event of another Skill, revision or decision, or to a closed event, is
-refused. A retry with a *different* decision submits a new event. If the pending
-revision disappears for good, its open event is cancelled.
+Without an `idempotency_key`, the manager looks for the same Skill revision,
+content digest, decision, reviewer and reason, preferring a closed event over an
+open one. With a key, feedback-manager deduplicates the submission by that key,
+and a key that belongs to an event of another Skill, revision or decision is
+refused. Event reuse and keyed replay require the same tenant; requests without
+a tenant can only use events without a tenant. If the pending revision
+disappears for good, its open event is cancelled.
 
 ## Persistence and restarts
 

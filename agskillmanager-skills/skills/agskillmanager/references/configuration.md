@@ -6,7 +6,7 @@ resolution (`capability_candidate_limit`, `capability_concurrency`,
 `capability_type`, `capability_server_id`, `capability_filter`,
 `include_unhealthy_capabilities`, `capability_cache_size`), feedback context
 (`feedback_context_limit`), dependency resolution bounds (`dependency_max_steps`)
-and bounded error history (`error_history_size`).
+and bounded observability sink error history (`error_history_size`).
 Pass it as `SkillManagerSetup(config=...)`, together with the sources and
 collaborators, to `SkillManager(setup)`.
 Default approval is false; explicitly enable it for generated instructions.

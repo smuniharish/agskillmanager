@@ -8,7 +8,7 @@ from collections import Counter, OrderedDict, deque
 from datetime import UTC, datetime
 from hashlib import sha256
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self, TypedDict
 from uuid import UUID
 
 from agxai import DecisionType, EvidenceType
@@ -26,7 +26,7 @@ from feedback_manager import (
     SubmitFeedbackRequest,
 )
 from mcp_capability_router import Capability, MCPCapabilityRouterError, RetrieveRequest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from refresh_engine import (
     AsyncScheduler,
     RefreshError,
@@ -1275,12 +1275,13 @@ class SkillManager:
         decision is never recorded twice. Otherwise a new event is submitted;
         with a key, feedback-manager returns the event the key already names.
         """
+        scope = _tenant_scope(request)
         decision = "approved" if approve else "rejected"
         reason = request.reason if isinstance(request, ApproveSkillRequest) else request.feedback
         payload = {"decision": decision, "feedback": reason, "reviewer": request.reviewer}
         category = FeedbackCategory.APPROVAL if approve else FeedbackCategory.REJECTION
+        statuses = _OPEN | {_CLOSED[approve]}
         if request.idempotency_key is None:
-            scope = _tenant_scope(request)
             matches = [
                 event
                 for event in await self._feedback.query(
@@ -1293,8 +1294,8 @@ class SkillManager:
                         **scope,
                     )
                 )
-                if _covers(event, skill, approve=approve, statuses=_OPEN | {_CLOSED[approve]})
-                and _tenant_of(event) == scope["tenant_id"]
+                if _tenant_of(event) == scope["tenant_id"]
+                and _covers(event, skill, approve=approve, statuses=statuses)
                 and all(event.payload.get(key) == value for key, value in payload.items())
             ]
             closed = [event for event in matches if event.status is _CLOSED[approve]]
@@ -1317,7 +1318,8 @@ class SkillManager:
                 idempotency_key=request.idempotency_key,
             )
         )
-        if not _covers(event, skill, approve=approve, statuses=_OPEN | {_CLOSED[approve]}):
+        _check_decision_tenant(event, scope["tenant_id"], approve=approve)
+        if not _covers(event, skill, approve=approve, statuses=statuses):
             failure = SkillApprovalError if approve else SkillRejectionError
             raise failure(
                 f"the idempotency key of this {'approval' if approve else 'rejection'} belongs"
@@ -1333,16 +1335,19 @@ class SkillManager:
         recorded = governance.approval_event_id if approve else governance.rejection_event_id
         if request.idempotency_key is None or recorded is None:
             return None
+        scope = _tenant_scope(request)
         try:
             events = await self._feedback.query(
-                FeedbackQuery(
-                    idempotency_key=request.idempotency_key, limit=1, **_tenant_scope(request)
-                )
+                FeedbackQuery(idempotency_key=request.idempotency_key, limit=1, **scope)
             )
         except Exception as error:
             failure = SkillApprovalError if approve else SkillRejectionError
             raise failure("the decision could not be checked for a replay") from error
-        return recorded if events and str(events[0].feedback_id) == recorded else None
+        if not events:
+            return None
+        event = events[0]
+        _check_decision_tenant(event, scope["tenant_id"], approve=approve)
+        return recorded if str(event.feedback_id) == recorded else None
 
     async def _abandon_if_superseded(
         self, error: Exception, skill: Skill, feedback_id: UUID
@@ -1379,9 +1384,8 @@ class SkillManager:
     ) -> tuple[SkillFeedback, ...]:
         """Return the newest rejections of ``parent`` recorded in the request's tenant.
 
-        feedback-manager filters by tenant before applying the limit; events of
-        another tenant are dropped again here, so a store ignoring the scope
-        can return fewer rejections but never another tenant's.
+        FeedbackManager applies the query before the limit. Recheck its
+        predicates before forwarding any event to the generator.
         """
         limit = self._config.feedback_context_limit
         if limit == 0:
@@ -1389,6 +1393,7 @@ class SkillManager:
         scope = _tenant_scope(request)
         events: Sequence[FeedbackEvent] = await self._feedback.query(
             FeedbackQuery(
+                source=FeedbackSource.HUMAN,
                 category=FeedbackCategory.REJECTION,
                 target_type=_SKILL_TARGET,
                 target_id=parent.skill_id,
@@ -1398,16 +1403,38 @@ class SkillManager:
                 **scope,
             )
         )
-        events = [event for event in events if _tenant_of(event) == scope["tenant_id"]]
-        return tuple(
-            SkillFeedback(
-                feedback_id=str(event.feedback_id),
-                payload=event.payload,
-                metadata=event.metadata,
-                created_at=event.created_at,
-            )
-            for event in events
-        )
+        feedback: list[SkillFeedback] = []
+        for item in events:
+            try:
+                # Pydantic trusts existing model instances, including the target and context.
+                data = (
+                    {
+                        key: dict(value) if isinstance(value, BaseModel) else value
+                        for key, value in item
+                    }
+                    if isinstance(item, FeedbackEvent)
+                    else None
+                )
+                event = FeedbackEvent.model_validate(data, strict=True)
+                if _tenant_of(event) != scope["tenant_id"] or not _matches_review(
+                    event, parent.skill_id, category=FeedbackCategory.REJECTION, statuses=_REJECTED
+                ):
+                    continue
+                feedback.append(
+                    SkillFeedback(
+                        feedback_id=str(event.feedback_id),
+                        payload=event.payload,
+                        metadata=event.metadata,
+                        created_at=event.created_at,
+                    )
+                )
+            except ValidationError:
+                logger.warning(
+                    "skill_rejection_feedback_invalid", extra={"skill_id": parent.skill_id}
+                )
+            if len(feedback) == limit:
+                break
+        return tuple(feedback)
 
     async def _resolve_capabilities(
         self, skills: Sequence[Skill]
@@ -1686,15 +1713,27 @@ def _covers(
     """Return whether a feedback event records a human decision on exactly this revision."""
     category = FeedbackCategory.APPROVAL if approve else FeedbackCategory.REJECTION
     return (
-        event.target.type == _SKILL_TARGET
-        and event.target.id == skill.skill_id
-        and event.category == category
-        and event.source == FeedbackSource.HUMAN
-        and event.status in statuses
+        _matches_review(event, skill.skill_id, category=category, statuses=statuses)
         and event.payload.get("decision") == ("approved" if approve else "rejected")
         and event.metadata.get("skill_id") == skill.skill_id
         and event.metadata.get("skill_revision") == skill.revision
         and event.metadata.get("content_digest") == skill.content_digest
+    )
+
+
+def _matches_review(
+    event: FeedbackEvent,
+    skill_id: str,
+    *,
+    category: FeedbackCategory,
+    statuses: frozenset[FeedbackStatus],
+) -> bool:
+    return (
+        event.target.type == _SKILL_TARGET
+        and event.target.id == skill_id
+        and event.category == category
+        and event.source == FeedbackSource.HUMAN
+        and event.status in statuses
     )
 
 
@@ -1708,9 +1747,15 @@ def _text(payload: Mapping[str, object], key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _tenant_of(event: FeedbackEvent) -> str | None:
-    context = event.execution_context
+def _tenant_of(value: FeedbackEvent | _Scoped) -> str | None:
+    context = value.execution_context
     return None if context is None else context.tenant_id
+
+
+def _check_decision_tenant(event: FeedbackEvent, tenant: str | None, *, approve: bool) -> None:
+    if _tenant_of(event) != tenant:
+        failure = SkillApprovalError if approve else SkillRejectionError
+        raise failure("the decision feedback is outside the request's tenant scope")
 
 
 def _facts(skill: Skill) -> dict[str, EvidenceValue]:
@@ -1726,10 +1771,14 @@ def _facts(skill: Skill) -> dict[str, EvidenceValue]:
     }
 
 
-def _tenant_scope(request: _Scoped) -> dict[str, Any]:
-    """Return the `FeedbackQuery` fields feedback-manager scopes idempotency keys by."""
-    context = request.execution_context
-    tenant = None if context is None else context.tenant_id
+class _TenantScope(TypedDict):
+    tenant_id: str | None
+    unscoped_only: bool
+
+
+def _tenant_scope(request: _Scoped) -> _TenantScope:
+    """Return the `FeedbackQuery` fields for an exact (possibly unscoped) tenant match."""
+    tenant = _tenant_of(request)
     return {"tenant_id": tenant, "unscoped_only": tenant is None}
 
 

@@ -16,7 +16,7 @@
 | `capability_cache_size` | `1024` | Bounded cache; zero disables |
 | `feedback_context_limit` | `20` | Rejections supplied when regenerating, applied within the request's tenant |
 | `dependency_max_steps` | `100_000` | Candidate selections one dependency resolution may try |
-| `error_history_size` | `100` | Bounded observability failure history |
+| `error_history_size` | `100` | Maximum observability sink failures retained in `manager.observability_errors`; does not include XAI evidence failures |
 
 `SkillManager` takes a single `SkillManagerSetup`: the config plus every
 collaborator (`sources`, `registry`, `discovery`, `validator`,

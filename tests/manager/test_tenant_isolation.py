@@ -1,9 +1,10 @@
-"""Rejection feedback passed to generators never crosses a tenant boundary."""
+"""Feedback returned by a store cannot bypass SkillManager's review boundaries."""
 
 from __future__ import annotations
 
 import dataclasses
 from typing import TYPE_CHECKING
+from unittest.mock import Mock
 
 import pytest
 from feedback_manager import (
@@ -21,12 +22,19 @@ from feedback_manager import (
 )
 
 from skill_manager import (
+    ApproveSkillRequest,
     GenerateSkillRequest,
+    LoadSkillRequest,
+    RegisterSkillRequest,
     RejectSkillRequest,
     Skill,
+    SkillApprovalError,
+    SkillLifecycleError,
+    SkillLifecycleState,
     SkillManager,
     SkillManagerConfig,
     SkillManagerSetup,
+    SkillRejectionError,
 )
 from tests.helpers import StaticGenerator, make_skill
 
@@ -56,6 +64,23 @@ class RecordingFeedback(FeedbackManager):
             if query.category == FeedbackCategory.REJECTION
             and query.status is FeedbackStatus.REJECTED
         ]
+
+
+class NoncompliantFeedback(FeedbackManager):
+    """Return scripted events without honoring the caller's tenant or query."""
+
+    submitted_event: FeedbackEvent | None = None
+    query_events: tuple[FeedbackEvent, ...] | None = None
+
+    async def submit(self, request: SubmitFeedbackRequest) -> FeedbackEvent:
+        if self.submitted_event is not None:
+            return self.submitted_event
+        return await super().submit(request)
+
+    async def query(self, query: FeedbackQuery | None = None) -> Sequence[FeedbackEvent]:
+        if self.query_events is not None:
+            return self.query_events
+        return await super().query(query)
 
 
 def context(tenant: str | None) -> ExecutionContext | None:
@@ -95,6 +120,137 @@ async def rejected_draft(
 def manager_with(feedback: FeedbackManager, limit: int = 10) -> SkillManager:
     config = SkillManagerConfig(require_human_approval=True, feedback_context_limit=limit)
     return SkillManager(SkillManagerSetup(config=config, feedback_manager=feedback))
+
+
+async def keyed_decision(
+    manager: SkillManager, pending: Skill, tenant: str | None, *, approve: bool
+) -> Skill:
+    if approve:
+        return await manager.approve_skill(
+            ApproveSkillRequest(
+                skill_id=pending.skill_id,
+                reviewer="reviewer",
+                reason="Reviewed",
+                execution_context=context(tenant),
+                idempotency_key="review-1",
+            )
+        )
+    return await manager.reject_skill(
+        RejectSkillRequest(
+            skill_id=pending.skill_id,
+            reviewer="reviewer",
+            feedback="Reviewed",
+            execution_context=context(tenant),
+            idempotency_key="review-1",
+        )
+    )
+
+
+@pytest.mark.parametrize("approve", [True, False], ids=["approve", "reject"])
+@pytest.mark.parametrize(
+    ("tenant", "event_tenant"),
+    [("acme", "globex"), ("acme", None), (None, "acme")],
+    ids=["other-tenant", "unscoped-event", "unscoped-request"],
+)
+async def test_keyed_decisions_refuse_a_submission_from_outside_the_tenant(
+    tenant: str | None, event_tenant: str | None, *, approve: bool
+) -> None:
+    feedback = NoncompliantFeedback()
+    async with manager_with(feedback) as manager:
+        pending = await manager.register_skill(
+            RegisterSkillRequest(skill=make_skill(state=SkillLifecycleState.PENDING_APPROVAL))
+        )
+        decision = "approved" if approve else "rejected"
+        feedback.submitted_event = await feedback.submit(
+            SubmitFeedbackRequest(
+                source=FeedbackSource.HUMAN,
+                category=FeedbackCategory.APPROVAL if approve else FeedbackCategory.REJECTION,
+                target=FeedbackTarget(type=FeedbackTargetType("skill"), id=pending.skill_id),
+                payload={"decision": decision, "feedback": "Reviewed", "reviewer": "reviewer"},
+                metadata={
+                    "skill_id": pending.skill_id,
+                    "skill_revision": pending.revision,
+                    "content_digest": pending.content_digest,
+                },
+                execution_context=context(event_tenant),
+                idempotency_key="review-1",
+            )
+        )
+        with pytest.raises(SkillApprovalError if approve else SkillRejectionError, match="tenant"):
+            await keyed_decision(manager, pending, tenant, approve=approve)
+        assert await manager.load(LoadSkillRequest(name_or_skill_id=pending.skill_id)) == pending
+        (stored,) = await feedback.query()
+        assert stored == feedback.submitted_event
+    await feedback.aclose()
+
+
+@pytest.mark.parametrize("approve", [True, False], ids=["approve", "reject"])
+async def test_keyed_replay_requires_the_tenant_even_when_the_recorded_id_matches(
+    *, approve: bool
+) -> None:
+    feedback = NoncompliantFeedback()
+    async with manager_with(feedback) as manager:
+        pending = await manager.register_skill(
+            RegisterSkillRequest(skill=make_skill(state=SkillLifecycleState.PENDING_APPROVAL))
+        )
+
+        decided = await keyed_decision(manager, pending, "acme", approve=approve)
+        (event,) = await feedback.query()
+        feedback.query_events = ()
+        with pytest.raises(SkillLifecycleError, match="only a PENDING_APPROVAL Skill"):
+            await keyed_decision(manager, pending, "acme", approve=approve)
+        feedback.query_events = (event,)
+        for tenant in ("globex", None):
+            with pytest.raises(
+                SkillApprovalError if approve else SkillRejectionError, match="tenant"
+            ):
+                await keyed_decision(manager, pending, tenant, approve=approve)
+        assert await keyed_decision(manager, pending, "acme", approve=approve) == decided
+        assert list(await FeedbackManager.query(feedback)) == [event]
+    await feedback.aclose()
+
+
+async def test_generation_filters_a_mixed_rejection_query_result(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    feedback = NoncompliantFeedback()
+    generator = StaticGenerator(make_skill())
+    async with manager_with(feedback, limit=2) as manager:
+        parent = await rejected_draft(manager, generator, "acme")
+        await reject_as(feedback, parent, "acme", "latest")
+        latest, earlier = await feedback.query(FeedbackQuery(newest_first=True))
+        feedback.query_events = (
+            latest.model_copy(update={"execution_context": context("globex")}),
+            latest.model_copy(update={"target": latest.target.model_copy(update={"id": "other"})}),
+            latest.model_copy(
+                update={"target": FeedbackTarget(type=FeedbackTargetType.RUN, id=parent.skill_id)}
+            ),
+            latest.model_copy(update={"category": FeedbackCategory.COMMENT}),
+            latest.model_copy(update={"status": FeedbackStatus.RECEIVED}),
+            latest.model_copy(update={"source": FeedbackSource.AGENT}),
+            latest.model_copy(update={"payload": "not a feedback payload"}),
+            latest.model_copy(
+                update={"target": FeedbackTarget.model_construct(type=latest.target.type)}
+            ),
+            Mock(),
+            latest,
+            earlier,
+            earlier,
+        )
+        await manager.generate_skill(
+            GenerateSkillRequest(
+                generator=generator,
+                input="revise",
+                parent_skill_id=parent.skill_id,
+                execution_context=context("acme"),
+            )
+        )
+    await feedback.aclose()
+    assert [item.payload["feedback"] for item in generator.requests[-1].feedback] == [
+        "latest",
+        "acme first",
+    ]
+    assert caplog.messages.count("skill_rejection_feedback_invalid") == 3
 
 
 @pytest.mark.parametrize("ignore_scope", [False, True], ids=["scoped-store", "unscoped-store"])
