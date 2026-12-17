@@ -37,7 +37,8 @@ class SkillGenerationRequest(BaseModel):
 
     Attributes:
         input: The caller's task description, prompt or structured input.
-        parent: The rejected revision being improved, if any.
+        parent: The rejected revision being improved, if any. The manager
+            omits reviewer attribution and decision reasons from this copy.
         feedback: Rejections of ``parent`` recorded in the tenant of
             ``execution_context`` (unscoped ones without a tenant), newest first.
         execution_context: The caller's agent run context, if any.

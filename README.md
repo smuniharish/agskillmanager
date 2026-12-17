@@ -4,7 +4,7 @@
 
 # agskillmanager
 
-**Governed, framework-agnostic Skill lifecycle management for AI agents.**
+**Validate, review and reuse agent instructions in Python.**
 
 [![CI](https://github.com/smuniharish/agskillmanager/actions/workflows/ci.yml/badge.svg)](https://github.com/smuniharish/agskillmanager/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/agskillmanager)](https://pypi.org/project/agskillmanager/)
@@ -14,22 +14,24 @@
 [![Typed](https://img.shields.io/badge/typing-typed-blue)](https://github.com/smuniharish/agskillmanager/blob/master/src/skill_manager/py.typed)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/smuniharish/agskillmanager/blob/master/LICENSE)
 
-Reusable instructions become application assets: validated, discoverable, versioned,
-reviewable and ready to compose. Skill Manager produces a typed `SkillBundle`;
-your agent framework owns execution.
+Skill Manager gives your application a catalog of versioned Skills: reusable
+instructions, prompts and their dependencies. Find the right revisions, put
+generated instructions through human review when required, and compose a typed
+`SkillBundle`. Your application decides how to execute it.
 
 ## Why Skill Manager?
 
-- Canonical YAML and typed, validated domain models.
-- Immutable revision identity, dependency resolution and provenance lineage.
-- Async ABC extension points for storage, discovery, generation and telemetry.
+- Store Skills as validated YAML and trace each revision back to its parents.
+- Compose bundles with dependencies resolved in order.
+- Plug in your own storage, discovery, generation and telemetry through async
+  interfaces.
 - Hybrid keyword, fuzzy and BM25 Skill discovery powered by
   [RetrievalLoom](https://pypi.org/project/retrievalloom/), with pluggable
   embeddings, rerankers and NLI.
 - Human approval, rejection and feedback-informed regeneration.
 - MCP capability resolution, refresh scheduling and bounded caches.
-- Fully configured downstream runtimes stay injectable, including their stores,
-  policies, plugins and transport options.
+- Pass in existing runtimes without re-entering their storage, policy, plugin
+  or transport settings.
 - No LangChain or LangGraph dependency in core. Works with plain Python, Agno,
   CrewAI or any runtime that consumes instructions.
 
@@ -85,18 +87,20 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Every operation takes exactly one validated request object, for example
+Operations that take input use one validated request object, for example
 `list_skills(SkillQuery())` or `refresh(RefreshRequest())`. Pass a
 `SkillManagerSetup(sources=(FilesystemSkillSource(FilesystemSkillSourceConfig(...)),))`
-for YAML persistence, or inject a PostgreSQL registry for a shared catalog. Enable
-`require_human_approval=True` when generating untrusted instructions: pending Skills
-are persisted to the source, and approvals are bound to the Skill's ID, revision
-and content digest. The default feedback store is in memory, so agent approvals
-cannot be verified after a restart and those Skills return to review; inject a
-persistent feedback store for restart-safe approvals. Upgrading from 2.x? Read
+for YAML persistence, or inject a PostgreSQL registry for a shared catalog.
+
+Set `require_human_approval=True` to hold generated instructions for review.
+Approvals bind to the Skill's ID, revision and content digest; your application
+authenticates and authorizes reviewers. If you persist Skills, also persist
+their feedback events so the manager can verify approvals after a restart.
+Otherwise, previously approved agent Skills return to review when that policy
+is enabled. Upgrading from 2.x? Read
 [Migrating to 3.0](https://agskillmanager.readthedocs.io/en/latest/getting-started/migration/).
 
-## Hardened by default
+## Storage and validation safeguards
 
 - Strict YAML (duplicate keys rejected), bounded documents, and filesystem sources
   that reject symlinks and write atomically.
@@ -119,8 +123,8 @@ persistent feedback store for restart-safe approvals. Upgrading from 2.x? Read
 ## Container
 
 ```console
-podman build -t agskillmanager:3.0.0 -f Containerfile .
-podman run --rm agskillmanager:3.0.0
+podman build -t agskillmanager:3.0.1 -f Containerfile .
+podman run --rm agskillmanager:3.0.1
 ```
 
 The multi-stage image runs as a non-root user and verifies the installation by default.
@@ -161,7 +165,7 @@ uv run --no-sync pytest
 uv run --no-sync zensical build --strict
 ```
 
-CI measures 100% line and branch coverage with a PostgreSQL service, checks Python
+CI requires 100% line and branch coverage with a PostgreSQL service, checks Python
 3.12–3.14, validates docs and verifies a core wheel without optional frameworks.
 Service/model examples are live-tested when their documented environment variables
 are set. Never commit credentials.

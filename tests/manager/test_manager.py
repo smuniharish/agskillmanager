@@ -311,7 +311,11 @@ async def test_generate_and_revise(sink: RecordingSink) -> None:
         (feedback,) = generator.requests[-1].feedback
         assert feedback.payload["feedback"] == "Too vague."
         assert feedback.metadata["n"] == 1
-        assert generator.requests[-1].parent == rejected
+        parent = generator.requests[-1].parent
+        assert parent is not None
+        assert parent.skill_id == rejected.skill_id
+        assert parent.content_digest == rejected.content_digest
+        assert parent.lifecycle.state is SkillLifecycleState.REJECTED
         assert "skill.registered" in sink.names()
 
 

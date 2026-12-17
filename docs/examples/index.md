@@ -32,9 +32,12 @@ kept in memory, so agent-approved Skills return to review after a restart.
 ## Model-backed examples
 
 `llm_skill_generation.py`, `langgraph_agent.py` and `create_agent.py` read
-`EXPLABS_API_KEY` or `OPENAI_API_KEY`.
-`OPENAI_BASE_URL` and `OPENAI_MODEL` select any OpenAI-compatible endpoint.
-Never commit a populated `.env`; export settings into the shell before running.
+`EXPLABS_API_KEY` or `OPENAI_API_KEY`. Set one key for the provider you intend
+to use. Leave `OPENAI_BASE_URL` and `OPENAI_MODEL` unset to use that provider's
+example defaults. To use a different OpenAI-compatible endpoint, set both
+overrides and supply a key issued for that endpoint. Never send a provider's
+key to an endpoint you don't trust. Export settings into the shell before
+running and never commit a populated `.env`.
 Tests execute all three with scripted chat models; live tests run when a key is present.
 
 ## Local-model discovery
@@ -42,7 +45,9 @@ Tests execute all three with scripted chat models; live tests run when a key is 
 `local_models_discovery.py` adds dense search with bge-m3, reranking with
 bge-reranker-v2-m3 and claim checking with an NLI model (default
 `UltraBERT-150M-nli`; set `NLI_MODEL` to another folder under `models/`). Custom
-architectures load their bundled modeling code with `trust_remote_code`.
+NLI architectures can execute Python bundled with the local model because the
+loader uses `trust_remote_code`. Use only model directories you trust and have
+reviewed.
 Weights are read from `MODELS_DIR` (default `models/`, which is gitignored) and are
 never downloaded:
 

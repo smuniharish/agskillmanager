@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Build:  podman build -t agskillmanager:3.0.0 -f Containerfile .
-# Run:    podman run --rm agskillmanager:3.0.0
+# Build:  podman build -t agskillmanager:3.0.1 -f Containerfile .
+# Run:    podman run --rm agskillmanager:3.0.1
 # Tests:  podman build --target test -t agskillmanager-test -f Containerfile .
 
 ARG PYTHON_IMAGE=docker.io/library/python:3.14-slim-trixie@sha256:080b4f1282edb604b21e61dfca35d1d215ed6cd1c17de27ccfc34e6fadc4ee49

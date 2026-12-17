@@ -2,18 +2,19 @@
 
 <img src="assets/logo.svg" alt="AG Skill Manager" width="72">
 
-**Govern reusable instructions without choosing an agent framework.**
+**Validate, review and reuse agent instructions in Python.**
 
-Skill Manager validates and stores Skills, discovers the right revisions, enforces
-human review, resolves dependencies and MCP capabilities, and produces a typed
-`SkillBundle`. Your application owns execution.
+Keep reusable instructions in a versioned Skill catalog, with optional human
+review for generated revisions. Find the Skills your agent needs and resolve
+their dependencies and MCP capabilities into a typed `SkillBundle`. Your
+application decides how to use that bundle.
 
 | Start here | What you will learn |
 |---|---|
 | [Quickstart](getting-started/quickstart.md) | Register, discover and compose Skills |
 | [Migrating to 3.0](getting-started/migration.md) | One request object per call and hardened behavior |
 | [Governance](guide/governance.md) | Generate, reject, improve and approve |
-| [Customization](integrations/customization.md) | Preserve downstream options |
+| [Customization](integrations/customization.md) | Bring your own stores, providers and runtimes |
 | [Examples](examples/index.md) | Frameworks, PostgreSQL, MCP and OTel |
 | [API reference](api/manager.md) | Public signatures and contracts |
 

@@ -409,9 +409,10 @@ class SkillManager:
     async def generate_skill(self, request: GenerateSkillRequest) -> Skill:
         """Generate, govern and register an agent Skill; it is never approved implicitly.
 
-        With ``parent_skill_id``, the generator also receives the ``REJECTED``
-        parent and its recorded rejections, and the result joins the parent's
-        lineage with the next revision number and a new Skill ID.
+        With ``parent_skill_id``, the generator receives the ``REJECTED`` parent
+        without reviewer attribution or reasons. Review text comes only from
+        tenant-scoped feedback. The result joins the parent's lineage with the
+        next revision number and a new Skill ID.
 
         Raises:
             SkillCreationDisabledError: If agent Skills are disabled.
@@ -424,12 +425,16 @@ class SkillManager:
         ):
             self._require_agent_creation()
             await self._ensure_loaded()
-            generator, parent = request.generator, None
+            generator, parent, feedback = request.generator, None, ()
             if request.parent_skill_id is not None:
                 parent = await self._registry.get(SkillRef(skill_id=request.parent_skill_id))
                 if parent.lifecycle.state is not SkillLifecycleState.REJECTED:
                     raise SkillLifecycleError("only a REJECTED Skill can be revised")
-            feedback = await self._rejections(parent, request) if parent is not None else ()
+                feedback = await self._rejections(parent, request)
+                parent = parent.replace(
+                    lifecycle=parent.lifecycle.replace(reason=None),
+                    governance=parent.governance.replace(reviewer=None, reason=None),
+                )
             candidate = await generator.generate(
                 SkillGenerationRequest(
                     input=request.input,
@@ -862,7 +867,9 @@ class SkillManager:
         if governance.approval_event_id is not None and not approved:
             if strict:
                 raise SkillGovernanceError("the approval event does not cover this Skill revision")
-            skill = skill.replace(governance=governance.replace(approval_event_id=None))
+            skill = skill.replace(
+                governance=SkillGovernance(), lifecycle=skill.lifecycle.replace(reason=None)
+            )
         if (
             state is SkillLifecycleState.ACTIVE
             and not approved
@@ -875,9 +882,14 @@ class SkillManager:
         return skill
 
     async def _approval_is_recorded(self, skill: Skill) -> bool:
-        """Return whether a resolved human approval covers exactly this revision and content."""
+        """Check that the resolved approval covers the revision and its review attribution."""
         event, _ = await self._evidence(skill.governance.approval_event_id or "", "approval")
-        return event is not None and _covers(event, skill, approve=True, statuses=_RESOLVED)
+        return (
+            event is not None
+            and _covers(event, skill, approve=True, statuses=_RESOLVED)
+            and event.payload.get("reviewer") == skill.governance.reviewer
+            and event.payload.get("feedback") == skill.governance.reason == skill.lifecycle.reason
+        )
 
     async def _verify_rejection(self, skill: Skill) -> None:
         """Check that a loaded ``REJECTED`` revision carries real rejection evidence.

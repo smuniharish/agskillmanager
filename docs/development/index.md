@@ -21,6 +21,14 @@ PostgreSQL database. CI tests Python 3.12–3.14, lowest direct dependencies and
 core wheel without LangChain/LangGraph. Never weaken the coverage target to hide
 untested paths.
 
+## Codebase map
+
+Read the [stack](../codebase/STACK.md), [structure](../codebase/STRUCTURE.md) and
+[architecture](../codebase/ARCHITECTURE.md) before changing a subsystem. See
+the [conventions](../codebase/CONVENTIONS.md), [integration map](../codebase/INTEGRATIONS.md),
+[testing guide](../codebase/TESTING.md) and [maintenance concerns](../codebase/CONCERNS.md)
+for the checks and trade-offs that apply to changes.
+
 ## Publishing
 
 1. Connect the repository to Read the Docs as `agskillmanager`; use `.readthedocs.yaml`.

@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.0.1
+
+- Generators receive parent Skill content without reviewer attribution or
+  decision reasons. Only tenant-scoped feedback supplies review text.
+- Imported approvals must match the reviewer and reason in the recorded
+  approval as well as the Skill ID, revision and content digest.
+- Feedback events are validated at every Feedback Manager boundary (submission, replay,
+  evidence and rejection queries): tenant scope is enforced exactly, malformed or
+  non-`FeedbackEvent` responses are rejected, and generation only sees rejection
+  feedback matching its tenant, skill, category, status and source.
+- `SkillFeedback.payload` and `.metadata` reject credential-like keys recursively.
+- Corrected the `error_history_size` documentation: it retains observability sink
+  failures only.
+
 ## 3.0.0
 
 Every public entry point now takes one validated input object, matching the

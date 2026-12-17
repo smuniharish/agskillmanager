@@ -11,14 +11,13 @@ generation. The package does not authenticate reviewers.
   and write atomically under a directory lock.
 - Document size and count limits are enforced before every write, so storage
   never holds a document that cannot be loaded.
-- Every value crossing a trust boundary is validated: models revalidate
-  instances, so a generator or validator returning `model_construct`-built,
-  invalid nested models is refused.
+- The manager revalidates Skills from generators and validators, including
+  invalid nested models built with `model_construct`.
 - Credential-like keys (`api_key`, `token`, `password`, `authorization`,
   `secret`, ...) are rejected at any nesting depth in request and feedback
   metadata, generation context and prompt names.
-- Approvals are bound to the Skill's `skill_id`, `revision` and `content_digest`;
-  approval evidence is re-verified on every load and never covers changed content.
+- Approvals are bound to the Skill's `skill_id`, `revision` and `content_digest`.
+  The manager checks approval evidence, including reviewer and reason, on load.
   Unverifiable agent approvals are demoted to review, never trusted. Rejection
   evidence of loaded `REJECTED` documents is verified against the feedback store;
   fabricated or mismatched evidence is refused.
@@ -38,8 +37,9 @@ generation. The package does not authenticate reviewers.
 - Feedback lookups are tenant-scoped by the request's `ExecutionContext`: decision
   retries and replays, and the rejections passed to a generator, only see events of
   the same tenant (or only unscoped events without a tenant), and returned events
-  are re-checked, so one tenant's reviewer feedback never reaches another's
-  generator even when they revise the same Skill.
+  are re-checked. The parent copy passed to a generator omits reviewer attribution
+  and decision reasons; only the scoped feedback list carries review text. The
+  catalog itself is shared, so the application must enforce access to its Skills.
 - AGXAI evidence is mandatory and strict: an operation whose evidence cannot be
   recorded is refused. Evidence holds identifiers, digests and states only.
 - Discovery provider results are re-checked by the manager: only `ACTIVE` catalog

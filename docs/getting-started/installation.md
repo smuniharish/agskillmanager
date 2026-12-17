@@ -31,22 +31,25 @@ uv run --no-sync python examples/quickstart.py
 The repository's multi-stage `Containerfile` builds the core wheel and installs it
 into a slim Python 3.14 runtime image that runs as the non-root user `agsm`
 (UID 10001). Its default command runs the Agent Skill's `verify_setup.py`, which
-registers a Skill, builds a bundle and prints `{"ok": true, "version": "3.0.0"}`:
+registers a Skill, builds a bundle and prints `{"ok": true, "version": "3.0.1"}`:
 
 ```console
-podman build -t agskillmanager:3.0.0 -f Containerfile .
-podman run --rm agskillmanager:3.0.0
-podman run --rm agskillmanager:3.0.0 python /app/examples/custom_framework.py
+podman build -t agskillmanager:3.0.1 -f Containerfile .
+podman run --rm agskillmanager:3.0.1
+podman run --rm agskillmanager:3.0.1 python /app/examples/custom_framework.py
 ```
 
 The image contains no optional extras, credentials or network services; derive
-your own image to add extras. The `test` stage installs the full locked
-development environment (excluding the local-model group) and runs the offline
-test suite:
+your own image to add extras. The `test` stage installs the locked development
+environment without the local-model group. To run the tests without a PostgreSQL
+service or the full coverage gate:
 
 ```console
 podman build --target test -t agskillmanager-test -f Containerfile .
-podman run --rm agskillmanager-test
+podman run --rm agskillmanager-test uv run --no-sync pytest -p no:cacheprovider -m "not live"
 ```
+
+For the full coverage check, provide a disposable PostgreSQL database as
+described in the [development guide](../development/index.md).
 
 Upgrading from an earlier release? See [Migrating to 3.0](migration.md).

@@ -11,7 +11,7 @@ description: >-
 license: Apache-2.0
 compatibility: Python 3.12-3.14 with agskillmanager 3.x. Optional integrations require their extras.
 metadata:
-  version: "3.0.0"
+  version: "3.0.1"
   documentation: "https://agskillmanager.readthedocs.io/en/latest/"
 ---
 

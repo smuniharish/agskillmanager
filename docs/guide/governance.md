@@ -51,7 +51,9 @@ optional `reason`.
 
 Only a `REJECTED` Skill can be revised: `GenerateSkillRequest(parent_skill_id=...)`
 passes the parent and up to `feedback_context_limit` closed human rejections of
-that Skill to the generator.
+that Skill to the generator. The parent copy retains its content and lineage,
+but omits the reviewer and reasons in its governance and lifecycle data.
+Generators get review text only through the filtered feedback list.
 Rejections are scoped by the request's `execution_context`: with a `tenant_id`, only
 that tenant's rejections are passed (the limit applies within the tenant, newest
 first); without one, only rejections recorded without a tenant are. The context is
@@ -73,7 +75,8 @@ records `skill_id`, `skill_revision` and `content_digest`, and the Skill stores 
 event ID in `governance.approval_event_id`. These keys are reserved; request
 metadata may not set them. Evidence that does not match the Skill's current ID,
 revision and content digest is never accepted, so an approval cannot be reused for
-changed content.
+changed content. The document's reviewer and approval reason must also match
+what the event recorded.
 
 ```mermaid
 sequenceDiagram
@@ -130,7 +133,8 @@ Pending revisions are saved to their source, so the review queue survives a
 restart. When documents are loaded, the manager re-checks every approval against
 the feedback manager:
 
-- Approval evidence that cannot be verified is stripped.
+- If approval evidence does not verify, the manager strips its reference,
+  reviewer and reason.
 - With `require_human_approval=True`, an agent-generated `ACTIVE` Skill without
   verified approval is demoted to `PENDING_APPROVAL`.
 - `REJECTED` documents are kept only with verified rejection evidence: the

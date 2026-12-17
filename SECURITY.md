@@ -4,11 +4,11 @@
 
 | Version | Status | Security fixes |
 | --- | --- | --- |
-| 3.0.0 | In development on `master`, not yet released | Fixed on `master` before release |
-| 2.0.x | Current stable release on PyPI | Yes, until 3.0.0 is released |
+| 3.0.x | In development on `master`, not yet released | Fixed on `master` before release |
+| 2.0.x | Current stable release on PyPI | Yes, until 3.0.x is released |
 | 1.x | Superseded | No; upgrade to 2.0.x |
 
-Once 3.0.0 is published it becomes the supported release line.
+Once 3.0.x is published it becomes the supported release line.
 
 ## Reporting a vulnerability
 

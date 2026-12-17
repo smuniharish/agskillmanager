@@ -477,9 +477,14 @@ async def test_a_revision_sees_only_its_own_tenants_rejections(
                 execution_context=context(tenant),
             )
         )
+        assert await manager.load(LoadSkillRequest(name_or_skill_id=parent.skill_id)) == parent
 
     request = generator.requests[-1]
     assert request.execution_context == context(tenant)
+    assert request.parent is not None
+    assert request.parent.governance.reviewer is None
+    assert request.parent.governance.reason is None
+    assert request.parent.lifecycle.reason is None
     expected = {
         "acme": ["acme second", "acme first"],
         "globex": ["globex second"],

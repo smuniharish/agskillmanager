@@ -108,8 +108,40 @@ async def test_a_new_revision_cannot_reuse_an_old_approval(manager: SkillManager
 
 
 async def test_reregistering_an_approved_revision_keeps_it_active(manager: SkillManager) -> None:
-    skill = await approved(manager)
+    pending = await register(manager, agent_skill())
+    skill = await manager.approve_skill(
+        ApproveSkillRequest(skill_id=pending.skill_id, reviewer="reviewer:ana", reason="Reviewed.")
+    )
     assert await register(manager, skill) == skill
+
+
+@pytest.mark.parametrize("field", ["reviewer", "governance reason", "lifecycle reason"])
+async def test_approval_evidence_must_match_document_attribution(
+    manager: SkillManager, source: MemorySource, feedback: FlakyFeedback, field: str
+) -> None:
+    pending = await register(manager, agent_skill())
+    active = await manager.approve_skill(
+        ApproveSkillRequest(skill_id=pending.skill_id, reviewer="reviewer:ana", reason="Reviewed.")
+    )
+    altered = active.replace(
+        governance=active.governance.replace(
+            reviewer="reviewer:pat" if field == "reviewer" else active.governance.reviewer,
+            reason="Changed." if field == "governance reason" else active.governance.reason,
+        ),
+        lifecycle=active.lifecycle.replace(
+            reason="Changed." if field == "lifecycle reason" else active.lifecycle.reason
+        ),
+    )
+    with pytest.raises(SkillGovernanceError, match="does not cover"):
+        await register(manager, altered)
+    assert await load(manager, active.skill_id) == active
+
+    source.put(altered, active.skill_id)
+    setup = SkillManagerSetup(config=GOVERNED, sources=(source,), feedback_manager=feedback)
+    async with SkillManager(setup) as reader:
+        current = await load(reader, active.skill_id)
+    assert current.lifecycle.state is PENDING
+    assert current.governance == SkillGovernance()
 
 
 async def test_unapproved_active_agent_skills_are_held_for_review(manager: SkillManager) -> None:
